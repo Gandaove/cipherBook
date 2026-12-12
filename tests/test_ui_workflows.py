@@ -9,9 +9,9 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QMouseEvent
-from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPlainTextEdit
+from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtGui import QDrag, QDragMoveEvent, QDropEvent, QFont, QMouseEvent
+from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPlainTextEdit, QStyleOptionViewItem
 from qfluentwidgets import (
     BodyLabel,
     BreadcrumbBar,
@@ -27,8 +27,9 @@ from cipherbook.core.i18n import get_language, set_language
 from cipherbook.core.models import FieldKind, NodeType, VaultNode, create_template_group
 from cipherbook.services.clipboard import SecureClipboard
 from cipherbook.services.settings import SettingsManager
+from cipherbook.ui.detail_panel import FIELD_REORDER_MIME, _DraggableFieldCard, _FieldDragHandle
 from cipherbook.ui.dialogs.help_dialog import HelpDialog
-from cipherbook.ui.dialogs.node_dialogs import FieldEditDialog
+from cipherbook.ui.dialogs.node_dialogs import FieldEditDialog, _FastDialogBase
 from cipherbook.ui.dialogs.password_gen_dialog import PasswordGeneratorDialog
 from cipherbook.ui.dialogs.recovery_dialog import RecoveryKeyDisplayDialog, RecoveryUnlockDialog
 from cipherbook.ui.dialogs.security_dialog import SecuritySettingsDialog
@@ -680,3 +681,576 @@ def test_language_switch_zh_en_live_refresh_and_persistence(
     assert uv.unlockBtn.text() == "解锁保险库"
     assert uv.langBtn.text() == "EN"
     assert SettingsManager(tmp_path / "settings.json").settings.language == "zh"
+
+
+def test_tree_drag_drop_immediate_refresh_arrows_and_font(
+    window: MainWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", lambda self: 1)
+    vault_path = tmp_path / "dnd.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("DndPass!1")
+    uv.createConfirmEdit.setText("DndPass!1")
+    uv.enableRecoveryCheck.setChecked(False)
+    uv._create_vault()
+
+    ws = window.workspaceView
+    vault = window._session.vault
+    target_grp = VaultNode.make_group("目标目录")
+    child_stub = VaultNode.make_field("说明", "ok", FieldKind.TEXT)
+    target_grp.children.append(child_stub)
+    vault.add_child(vault.root.id, target_grp)
+    ws.treePanel.refresh()
+    ws.detailPanel.show_node(vault.root.id)
+
+    window.show()
+    qapp.processEvents()
+
+    tree = ws.treePanel.tree
+    target_item = ws.treePanel._find_item(target_grp.id)
+    assert target_item is not None
+
+    # 1. Delegate typography check: 15px & DemiBold for group, Medium for field
+    opt_grp = QStyleOptionViewItem()
+    tree.itemDelegate().initStyleOption(opt_grp, tree.indexFromItem(target_item))
+    assert opt_grp.font.pixelSize() == 15
+    assert opt_grp.font.weight() == QFont.Weight.DemiBold
+
+    # 2. Enlarged branch arrow hitbox check (collapse then expand via x = level*indent + 20)
+    target_item.setExpanded(False)
+    qapp.processEvents()
+    assert target_item.isExpanded() is False
+    item_rect = tree.visualItemRect(target_item)
+    level = tree._item_level(target_item)
+    hit_x = level * tree.indentation() + 20  # wider than old 10px limit
+    hit_y = item_rect.center().y()
+    press = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress,
+        QPointF(hit_x, hit_y),
+        QPointF(hit_x, hit_y),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(tree.viewport(), press)
+    assert target_item.isExpanded() is True
+
+    # 3. External folder drop via real QDropEvent updates tree & detail immediately
+    drop_folder = tmp_path / "DraggedFolder"
+    (drop_folder / "sub").mkdir(parents=True)
+    (drop_folder / "sub" / "hello.txt").write_text("hi", encoding="utf-8")
+
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(drop_folder))])
+    drop_pos = QPointF(tree.visualItemRect(target_item).center())
+    drop_ev = QDropEvent(
+        drop_pos,
+        Qt.DropAction.CopyAction,
+        mime,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    tree.dropEvent(drop_ev)
+    qapp.processEvents()
+
+    imported = next((c for c in target_grp.children if c.name == "DraggedFolder"), None)
+    assert imported is not None
+    assert ws.treePanel._find_item(imported.id) is not None
+    assert ws.detailPanel.current_node_id == imported.id
+
+    # 4. Internal node drag-drop via real QDropEvent updates immediately without disappearing
+    movable = VaultNode.make_group("待移动目录")
+    vault.add_child(vault.root.id, movable)
+    ws.treePanel.refresh(select_node_id=movable.id)
+    qapp.processEvents()
+
+    movable_item = ws.treePanel._find_item(movable.id)
+    target_item = ws.treePanel._find_item(target_grp.id)
+    assert movable_item is not None and target_item is not None
+    tree.setCurrentItem(movable_item)
+    movable_item.setSelected(True)
+
+    class _FakeInternalDropEvent(QDropEvent):
+        def __init__(self, pos, action, mime_data, buttons, mods, src) -> None:
+            super().__init__(pos, action, mime_data, buttons, mods)
+            self._src = src
+
+        def source(self):
+            return self._src
+
+    empty_mime = QMimeData()
+    internal_ev = _FakeInternalDropEvent(
+        QPointF(tree.visualItemRect(target_item).center()),
+        Qt.DropAction.MoveAction,
+        empty_mime,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+        tree,
+    )
+    tree.dropEvent(internal_ev)
+    qapp.processEvents()
+
+    assert vault.find_parent(movable.id).id == target_grp.id
+    rebuilt_item = ws.treePanel._find_item(movable.id)
+    assert rebuilt_item is not None
+    assert rebuilt_item.parent().data(0, Qt.ItemDataRole.UserRole) == target_grp.id
+    assert ws.detailPanel.current_node_id == movable.id
+
+
+def test_back_button_and_mouse_side_button_navigation(
+    window: MainWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", lambda self: 1)
+    vault_path = tmp_path / "backnav.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("BackNav!1")
+    uv.createConfirmEdit.setText("BackNav!1")
+    uv.enableRecoveryCheck.setChecked(False)
+    uv._create_vault()
+
+    ws = window.workspaceView
+    vault = window._session.vault
+    l1 = VaultNode.make_group("L1")
+    l2 = VaultNode.make_group("L2")
+    leaf = VaultNode.make_field("Key", "Val", FieldKind.TEXT)
+    l2.children.append(leaf)
+    l1.children.append(l2)
+    vault.add_child(vault.root.id, l1)
+    ws.treePanel.refresh()
+
+    ws._navigate_to_node(leaf.id)
+    assert ws.detailPanel.current_node_id == leaf.id
+    assert ws.detailPanel.backBtn.isEnabled() is True
+
+    # 1. Click UI back button -> L2
+    ws.detailPanel.backBtn.click()
+    assert ws.detailPanel.current_node_id == l2.id
+
+    # 2. Mouse side BackButton -> L1
+    back_ev = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress,
+        QPointF(10, 10),
+        QPointF(10, 10),
+        Qt.MouseButton.BackButton,
+        Qt.MouseButton.BackButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(ws.detailPanel, back_ev)
+    assert ws.detailPanel.current_node_id == l1.id
+
+    # 3. Mouse side BackButton again -> Root, back button becomes disabled
+    QApplication.sendEvent(ws.detailPanel, back_ev)
+    assert ws.detailPanel.current_node_id == vault.root.id
+    assert ws.detailPanel.backBtn.isEnabled() is False
+
+
+def test_unlock_header_hides_recovery_and_unsupported_recovery_prompt(
+    window: MainWindow,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault_path = tmp_path / "norec.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createNameEdit.setText("NoRecVault")
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("NoRecPass!1")
+    uv.createConfirmEdit.setText("NoRecPass!1")
+    uv.enableRecoveryCheck.setChecked(False)
+    uv._create_vault()
+    window._lock_vault()
+
+    # Header summary must NOT disclose recovery status; recovery link remains enabled & clickable
+    meta_text = uv.vaultMetaLabel.text()
+    assert "NoRecVault" in meta_text
+    assert "应急恢复" not in meta_text
+    assert "Recovery" not in meta_text
+    assert uv.recoveryLinkBtn.isEnabled() is True
+
+    # Clicking recovery link on an unsupported vault shows warning InfoBar and does NOT open dialog
+    opened_dialogs: list[object] = []
+    monkeypatch.setattr(RecoveryUnlockDialog, "exec", lambda self: opened_dialogs.append(self) or 0)
+    warnings: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        "cipherbook.ui.unlock_view.InfoBar.warning",
+        lambda title, content, **kwargs: warnings.append((title, content)),
+    )
+
+    uv._open_recovery_dialog()
+    assert opened_dialogs == []
+    assert any("未支持恢复码找回" in msg for _, msg in warnings)
+
+
+def test_tree_outdent_horizontal_drag_preview_and_vertical_reorder(
+    window: MainWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", lambda self: 1)
+    vault_path = tmp_path / "outdent_drag.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("DragTest!1")
+    uv.createConfirmEdit.setText("DragTest!1")
+    uv.enableRecoveryCheck.setChecked(False)
+    uv._create_vault()
+
+    ws = window.workspaceView
+    vault = window._session.vault
+    l1 = VaultNode.make_group("AncL1")
+    l2 = VaultNode.make_group("AncL2")
+    l3 = VaultNode.make_group("AncL3")
+    deep_grp = VaultNode.make_group("DeepChild")
+    sib_a = VaultNode.make_group("SibA")
+    sib_b = VaultNode.make_group("SibB")
+    l3.children.append(deep_grp)
+    l2.children.append(l3)
+    l1.children.extend([l2, sib_a, sib_b])
+    vault.add_child(vault.root.id, l1)
+
+    ws.treePanel.refresh()
+    ws.treePanel.tree.expandAll()
+    qapp.processEvents()
+
+    tree = ws.treePanel.tree
+    deep_item = ws.treePanel._find_item(deep_grp.id)
+    assert deep_item is not None
+    tree.setCurrentItem(deep_item)
+    deep_item.setSelected(True)
+
+    class _FakeDragMoveEvent(QDragMoveEvent):
+        def __init__(self, pos, actions, mime_data, buttons, mods, src) -> None:
+            super().__init__(pos, actions, mime_data, buttons, mods)
+            self._src = src
+
+        def source(self):
+            return self._src
+
+    class _FakeDropEvent(QDropEvent):
+        def __init__(self, pos, action, mime_data, buttons, mods, src) -> None:
+            super().__init__(pos, action, mime_data, buttons, mods)
+            self._src = src
+
+        def source(self):
+            return self._src
+
+    indent = tree.indentation()
+    deep_rect = tree.visualItemRect(deep_item)
+    mime_move = QMimeData()
+    tree_geom_before = tree.geometry()
+
+    # Dragging horizontally left into column 2 while staying on deep_item's Y row previews move to AncL1
+    outdent_pt = QPoint(indent * 2 + 4, deep_rect.center().y())
+    tree.dragMoveEvent(
+        _FakeDragMoveEvent(
+            outdent_pt,
+            Qt.DropAction.MoveAction,
+            mime_move,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            tree,
+        )
+    )
+    assert ws.treePanel.dropPreviewBanner.isVisibleTo(ws.treePanel)
+    assert "AncL1" in ws.treePanel.dropPreviewBanner.text()
+    # Floating overlay banner must not shift the tree viewport geometry
+    assert tree.geometry() == tree_geom_before
+
+    # Dragging further left into column 0 previews moving all the way up to Root
+    root_pt = QPoint(6, deep_rect.center().y())
+    tree.dragMoveEvent(
+        _FakeDragMoveEvent(
+            root_pt,
+            Qt.DropAction.MoveAction,
+            mime_move,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            tree,
+        )
+    )
+    assert vault.root.name in ws.treePanel.dropPreviewBanner.text()
+
+    # Release at outdent_pt (level 1 -> AncL1): deep_grp reparents immediately into AncL1
+    tree.dropEvent(
+        _FakeDropEvent(
+            QPointF(outdent_pt),
+            Qt.DropAction.MoveAction,
+            mime_move,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            tree,
+        )
+    )
+    qapp.processEvents()
+
+    assert not ws.treePanel.dropPreviewBanner.isVisibleTo(ws.treePanel)
+    assert vault.find_parent(deep_grp.id).id == l1.id
+    assert ws.treePanel._find_item(deep_grp.id) is not None
+    assert ws.detailPanel.current_node_id == deep_grp.id
+    assert window._session.dirty is True
+
+    # Vertical sibling reorder: drag SibB to top 25% of SibA
+    sib_a_item = ws.treePanel._find_item(sib_a.id)
+    sib_b_item = ws.treePanel._find_item(sib_b.id)
+    assert sib_a_item is not None and sib_b_item is not None
+    tree.setCurrentItem(sib_b_item)
+    sib_b_item.setSelected(True)
+    sib_a_rect = tree.visualItemRect(sib_a_item)
+    top_edge_pt = QPointF(sib_a_rect.center().x(), sib_a_rect.top() + 2)
+    tree.dropEvent(
+        _FakeDropEvent(
+            top_edge_pt,
+            Qt.DropAction.MoveAction,
+            mime_move,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            tree,
+        )
+    )
+    qapp.processEvents()
+
+    l1_names = [c.name for c in l1.children]
+    assert l1_names.index("SibB") < l1_names.index("SibA")
+
+    # Adjacent sibling top edge skips no-op reorder and resolves cleanly to "into"
+    sib_b_item = ws.treePanel._find_item(sib_b.id)
+    sib_a_item = ws.treePanel._find_item(sib_a.id)
+    assert sib_b_item is not None and sib_a_item is not None
+    tree.setCurrentItem(sib_b_item)
+    sib_b_item.setSelected(True)
+    sib_a_rect = tree.visualItemRect(sib_a_item)
+    tree.dragMoveEvent(
+        _FakeDragMoveEvent(
+            QPoint(sib_a_rect.center().x(), sib_a_rect.top() + 2),
+            Qt.DropAction.MoveAction,
+            mime_move,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            tree,
+        )
+    )
+    assert tree._drop_plan is not None
+    assert tree._drop_plan.mode == "into"
+    assert tree._drop_plan.target_parent_id == sib_a.id
+
+    # Hysteresis: "into" stays sticky down to rel_y=0.18; "reorder" stays sticky up to rel_y=0.25
+    deep_item = ws.treePanel._find_item(deep_grp.id)
+    assert deep_item is not None
+    tree.setCurrentItem(deep_item)
+    deep_item.setSelected(True)
+    tree.dragMoveEvent(
+        _FakeDragMoveEvent(
+            QPoint(sib_a_rect.center().x(), sib_a_rect.center().y()),
+            Qt.DropAction.MoveAction,
+            mime_move,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            tree,
+        )
+    )
+    assert tree._drop_plan is not None and tree._drop_plan.mode == "into"
+    tree.dragMoveEvent(
+        _FakeDragMoveEvent(
+            QPoint(sib_a_rect.center().x(), sib_a_rect.top() + max(1, int(sib_a_rect.height() * 0.18))),
+            Qt.DropAction.MoveAction,
+            mime_move,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            tree,
+        )
+    )
+    assert tree._drop_plan is not None and tree._drop_plan.mode == "into"
+
+    # Fresh hover at top edge enters "reorder", then moving inward to rel_y=0.25 retains "reorder"
+    tree._clear_drop_plan()
+    tree.dragMoveEvent(
+        _FakeDragMoveEvent(
+            QPoint(sib_a_rect.center().x(), sib_a_rect.top() + 2),
+            Qt.DropAction.MoveAction,
+            mime_move,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            tree,
+        )
+    )
+    assert tree._drop_plan is not None and tree._drop_plan.mode == "reorder"
+    tree.dragMoveEvent(
+        _FakeDragMoveEvent(
+            QPoint(sib_a_rect.center().x(), sib_a_rect.top() + max(1, int(sib_a_rect.height() * 0.25))),
+            Qt.DropAction.MoveAction,
+            mime_move,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            tree,
+        )
+    )
+    assert tree._drop_plan is not None and tree._drop_plan.mode == "reorder"
+
+
+def test_detail_panel_field_vertical_drag_reorder(
+    window: MainWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", lambda self: 1)
+    vault_path = tmp_path / "field_reorder.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("FieldOrd!1")
+    uv.createConfirmEdit.setText("FieldOrd!1")
+    uv.enableRecoveryCheck.setChecked(False)
+    uv._create_vault()
+
+    ws = window.workspaceView
+    vault = window._session.vault
+    grp = VaultNode.make_group("Credentials")
+    f1 = VaultNode.make_field("Alpha", "1", FieldKind.TEXT)
+    f2 = VaultNode.make_field("Beta", "2", FieldKind.SECRET)
+    f3 = VaultNode.make_field("Gamma", "3", FieldKind.URL)
+    sub = VaultNode.make_group("Sub")
+    grp.children.extend([f1, f2, f3, sub])
+    vault.add_child(vault.root.id, grp)
+
+    window.resize(1100, 760)
+    window.show()
+    ws.treePanel.refresh(select_node_id=grp.id)
+    ws._navigate_to_node(grp.id)
+    window._session.dirty = False
+    ws._sync_dirty_ui()
+    qapp.processEvents()
+
+    field_list = ws.detailPanel._field_list_widget
+    assert field_list is not None
+    assert len(field_list._cards) == 3
+    handles = field_list.findChildren(_FieldDragHandle)
+    assert len(handles) == 3
+    assert "}}" not in field_list.styleSheet()
+    assert all("}}" not in h.styleSheet() for h in handles)
+    assert all(isinstance(c, _DraggableFieldCard) for c in field_list._cards)
+
+    # Live interactive sliding drag started from the middle value label of card 0 ("Alpha")
+    card0, card1, card2 = field_list._cards
+    val_lbl0 = card0.findChildren(BodyLabel)[0]
+    press_pos = QPointF(val_lbl0.rect().center())
+    press_global = QPointF(val_lbl0.mapToGlobal(press_pos.toPoint()))
+    QApplication.sendEvent(
+        val_lbl0,
+        QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress,
+            press_pos,
+            press_global,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+    drag_dy = card2.geometry().bottom() - card0.geometry().center().y()
+    move_pos = QPointF(press_pos.x(), press_pos.y() + drag_dy)
+    move_global = QPointF(val_lbl0.mapToGlobal(move_pos.toPoint()))
+    QApplication.sendEvent(
+        val_lbl0,
+        QMouseEvent(
+            QMouseEvent.Type.MouseMove,
+            move_pos,
+            move_global,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+
+    # Sibling cards animate live into their shifted slots while still holding mouse button
+    assert field_list._dragging_card is card0
+    assert field_list._target_index == 2
+    assert field_list._placeholder_rect is not None
+    assert len(field_list._animations) >= 1
+
+    QApplication.sendEvent(
+        val_lbl0,
+        QMouseEvent(
+            QMouseEvent.Type.MouseButtonRelease,
+            move_pos,
+            move_global,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+    qapp.processEvents()
+
+    assert [c.name for c in grp.children if c.node_type == NodeType.FIELD] == ["Beta", "Gamma", "Alpha"]
+    # Subgroup stays in place
+    assert grp.children[-1].id == sub.id
+    assert window._session.dirty is True
+    # Left tree immediately reflects reordered fields
+    grp_item = ws.treePanel._find_item(grp.id)
+    assert grp_item is not None
+    assert [grp_item.child(i).data(0, Qt.ItemDataRole.UserRole) for i in range(3)] == [f2.id, f3.id, f1.id]
+
+    # Ordinary click on a field title label still navigates to the field detail page
+    rebuilt_list = ws.detailPanel._field_list_widget
+    assert rebuilt_list is not None
+    beta_lbl = rebuilt_list._cards[0].findChildren(ClickableLabel)[0]
+    click_pos = QPointF(beta_lbl.rect().center())
+    click_global = QPointF(beta_lbl.mapToGlobal(click_pos.toPoint()))
+    for ev_type, btn in (
+        (QMouseEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+        (QMouseEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+    ):
+        QApplication.sendEvent(
+            beta_lbl,
+            QMouseEvent(
+                ev_type,
+                click_pos,
+                click_global,
+                Qt.MouseButton.LeftButton,
+                btn,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+    assert ws.detailPanel.current_node_id == f2.id
+
+    # Tree enables O(1) uniform row heights; revisiting unchanged group hits LRU page cache
+    assert ws.treePanel.tree.uniformRowHeights() is True
+    ws._navigate_to_node(grp.id)
+    assert ws.detailPanel._field_list_widget is rebuilt_list
+
+    # Adding a child invalidates cache / updates fingerprint immediately
+    f4 = VaultNode.make_field("Delta", "4", FieldKind.TEXT)
+    vault.add_child(grp.id, f4)
+    ws.detailPanel.show_node(grp.id)
+    assert ws.detailPanel._field_list_widget is not rebuilt_list
+    assert len(ws.detailPanel._field_list_widget._cards) == 4
+
+    # QStackedWidget keeps cached group pages permanently parented (zero top-level window flash)
+    for _fp, page, _fl in ws.detailPanel._group_pages.values():
+        assert page.parent() is ws.detailPanel.pageStack
+        assert page.isWindow() is False
+        assert page.widget() is not None and page.widget().isWindow() is False
+
+    # Fast modal edit dialog uses lightweight _FastDialogBase and opens/closes cleanly
+    dlg = FieldEditDialog(window, name="Alpha", field_kind=FieldKind.TEXT, value="1")
+    assert isinstance(dlg, _FastDialogBase)
+    dlg.show()
+    qapp.processEvents()
+    dlg.accept()
+    qapp.processEvents()

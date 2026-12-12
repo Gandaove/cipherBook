@@ -226,7 +226,6 @@ class UnlockView(QWidget):
         rec_row = QHBoxLayout()
         rec_row.addStretch(1)
         self.recoveryLinkBtn = HyperlinkButton("", t("unlock.recovery_link"), tab)
-        self.recoveryLinkBtn.setEnabled(False)
         rec_row.addWidget(self.recoveryLinkBtn)
         rec_row.addStretch(1)
         layout.addLayout(rec_row)
@@ -434,7 +433,6 @@ class UnlockView(QWidget):
             self.hintBanner.setVisible(False)
             self.openPwdSection.setVisible(True)
             self.openKfSection.setVisible(False)
-            self.recoveryLinkBtn.setEnabled(False)
             return
 
         mode_names = {
@@ -442,13 +440,11 @@ class UnlockView(QWidget):
             AuthMode.KEYFILE: t("auth.keyfile"),
             AuthMode.PASSWORD_AND_KEYFILE: t("auth.password_and_keyfile_short"),
         }
-        rec_badge = t("unlock.meta_rec_on") if header.has_recovery_slot else t("unlock.meta_rec_off")
         self.vaultMetaLabel.setText(
             t(
                 "unlock.meta_summary",
                 name=header.vault_name,
                 mode=mode_names.get(header.primary_auth_mode, ""),
-                rec=rec_badge,
             )
         )
         self.vaultMetaLabel.setVisible(True)
@@ -465,7 +461,6 @@ class UnlockView(QWidget):
         self.openKfSection.setVisible(
             header.primary_auth_mode in (AuthMode.KEYFILE, AuthMode.PASSWORD_AND_KEYFILE)
         )
-        self.recoveryLinkBtn.setEnabled(header.has_recovery_slot)
 
     def _unlock_vault(self) -> None:
         raw_path = self.openPathEdit.text().strip()
@@ -534,8 +529,28 @@ class UnlockView(QWidget):
     def _open_recovery_dialog(self) -> None:
         raw_path = self.openPathEdit.text().strip()
         if not raw_path or not Path(raw_path).is_file():
+            InfoBar.warning(
+                t("unlock.pick_file_title"),
+                t("unlock.pick_file_msg"),
+                parent=self,
+                position=InfoBarPosition.TOP,
+            )
             return
-        dlg = RecoveryUnlockDialog(self, Path(raw_path))
+        path = Path(raw_path)
+        if self._header_info is None or self._inspected_path != path.resolve():
+            self._inspect_current_path()
+        if self._header_info is None:
+            return
+        if not self._header_info.has_recovery_slot:
+            InfoBar.warning(
+                t("unlock.no_recovery_title"),
+                t("unlock.no_recovery_msg"),
+                parent=self,
+                position=InfoBarPosition.TOP,
+                duration=3000,
+            )
+            return
+        dlg = RecoveryUnlockDialog(self, path)
         if dlg.exec() and dlg.recovered_session is not None:
             session = dlg.recovered_session
             self.clear_sensitive_inputs()

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtWidgets import QHBoxLayout, QWidget
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QDialog, QGraphicsOpacityEffect, QHBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
@@ -16,6 +18,7 @@ from qfluentwidgets import (
     PushButton,
     SubtitleLabel,
     TextEdit,
+    isDarkTheme,
 )
 
 from cipherbook.core.i18n import t
@@ -44,7 +47,41 @@ def get_template_items() -> list[tuple[str, str]]:
     ]
 
 
-class FieldEditDialog(MessageBoxBase):
+class _FastDialogBase(MessageBoxBase):
+    """Lightweight Fluent modal dialog with snappy 75ms OutCubic fade and zero full-window blur stutter."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._fade_anim: QPropertyAnimation | None = None
+        mask_color = QColor(0, 0, 0, 96) if isDarkTheme() else QColor(15, 23, 42, 56)
+        self.setMaskColor(mask_color)
+        self._apply_light_shadow()
+
+    def _apply_light_shadow(self) -> None:
+        self.setShadowEffect(blurRadius=22, offset=(0, 6), color=QColor(0, 0, 0, 75))
+
+    def showEvent(self, e) -> None:
+        QDialog.showEvent(self, e)
+        effect = QGraphicsOpacityEffect(self.widget)
+        self.widget.setGraphicsEffect(effect)
+        anim = QPropertyAnimation(effect, b"opacity", self)
+        anim.setStartValue(0.4)
+        anim.setEndValue(1.0)
+        anim.setDuration(75)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.finished.connect(self._apply_light_shadow)
+        self._fade_anim = anim
+        anim.start()
+
+    def done(self, code: int) -> None:
+        if self._fade_anim is not None:
+            self._fade_anim.stop()
+            self._fade_anim = None
+        self.widget.setGraphicsEffect(None)
+        QDialog.done(self, code)
+
+
+class FieldEditDialog(_FastDialogBase):
     """Create or edit a typed FIELD node."""
 
     def __init__(
@@ -141,7 +178,8 @@ class FieldEditDialog(MessageBoxBase):
         self.genPwdBtn.clicked.connect(self._open_generator)
 
         self._sync_value_widget()
-        self._update_strength(self.secretValueEdit.text())
+        if field_kind == FieldKind.SECRET or value:
+            self._update_strength(self.secretValueEdit.text())
 
     def current_kind(self) -> FieldKind:
         data = self.kindCombo.currentData()
@@ -199,7 +237,7 @@ class FieldEditDialog(MessageBoxBase):
         return True
 
 
-class TemplateCreateDialog(MessageBoxBase):
+class TemplateCreateDialog(_FastDialogBase):
     """Create an empty group or starter template group."""
 
     def __init__(self, parent: QWidget | None = None, default_key: str = "login") -> None:
@@ -248,7 +286,7 @@ class TemplateCreateDialog(MessageBoxBase):
         return True
 
 
-class RenameNodeDialog(MessageBoxBase):
+class RenameNodeDialog(_FastDialogBase):
     """Rename a group, field, or file node."""
 
     def __init__(self, parent: QWidget | None = None, current_name: str = "") -> None:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QMainWindow, QStackedWidget
 from qfluentwidgets import InfoBar, InfoBarPosition, MessageBox, isDarkTheme, qconfig
@@ -76,12 +76,22 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         # 解锁状态下监听全局键鼠与滚轮事件，持续重置空闲自动锁定计时器
-        if self._session is not None and event.type() in (
-            QEvent.Type.MouseButtonPress,
-            QEvent.Type.KeyPress,
-            QEvent.Type.Wheel,
-        ):
-            self._reset_idle_timer()
+        if self._session is not None:
+            if event.type() in (
+                QEvent.Type.MouseButtonPress,
+                QEvent.Type.KeyPress,
+                QEvent.Type.Wheel,
+            ):
+                self._reset_idle_timer()
+            # 支持鼠标侧键「后退」返回上一层目录（弹窗打开时不拦截）
+            if (
+                event.type() == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.BackButton
+                and self.stack.currentWidget() is self.workspaceView
+                and QApplication.activeModalWidget() is None
+            ):
+                self.workspaceView.go_parent()
+                return True
         return super().eventFilter(watched, event)
 
     def _reset_idle_timer(self) -> None:

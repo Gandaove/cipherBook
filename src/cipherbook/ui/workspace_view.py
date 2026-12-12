@@ -141,6 +141,7 @@ class WorkspaceView(QWidget):
         self.treePanel.status_message.connect(self._show_status_toast)
 
         self.detailPanel.node_navigate.connect(self._navigate_to_node)
+        self.detailPanel.back_requested.connect(self.go_parent)
         self.detailPanel.tree_mutated.connect(self._on_detail_mutated)
         self.detailPanel.copy_requested.connect(self._copy_to_clipboard)
 
@@ -162,6 +163,7 @@ class WorkspaceView(QWidget):
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
         QShortcut(QKeySequence("Ctrl+K"), self, activated=self._focus_search)
         QShortcut(QKeySequence("Ctrl+L"), self, activated=self.lock_requested.emit)
+        QShortcut(QKeySequence("Alt+Left"), self, activated=self.go_parent)
 
     def load_session(self, session: VaultSession) -> None:
         self._session = session
@@ -220,6 +222,22 @@ class WorkspaceView(QWidget):
         self.treePanel.select_node(node_id)
         if self.detailPanel.current_node_id != node_id:
             self.detailPanel.show_node(node_id)
+
+    def go_parent(self) -> bool:
+        """Navigate one level up toward the vault root."""
+        if self._session is None:
+            return False
+        current_id = self.detailPanel.current_node_id
+        if not current_id or current_id == self._session.vault.root.id:
+            return False
+        try:
+            parent = self._session.vault.find_parent(current_id)
+        except Exception:
+            return False
+        if parent is None:
+            return False
+        self._navigate_to_node(parent.id)
+        return True
 
     def _focus_search(self) -> None:
         self.searchEdit.setFocus()

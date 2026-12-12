@@ -244,6 +244,29 @@ class Vault:
     root: VaultNode
     created_at: str = field(default_factory=local_now_str)
     updated_at: str = field(default_factory=local_now_str)
+    _node_index: dict[str, VaultNode] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _parent_index: dict[str, str | None] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self._rebuild_index()
+
+    def _rebuild_index(self) -> None:
+        """重建节点 ID 与父节点 ID 的 O(1) 哈希索引。"""
+        self._node_index.clear()
+        self._parent_index.clear()
+        self._index_subtree(self.root, None)
+
+    def _index_subtree(self, node: VaultNode, parent_id: str | None) -> None:
+        self._node_index[node.id] = node
+        self._parent_index[node.id] = parent_id
+        for child in node.children:
+            self._index_subtree(child, node.id)
+
+    def _unindex_subtree(self, node: VaultNode) -> None:
+        self._node_index.pop(node.id, None)
+        self._parent_index.pop(node.id, None)
+        for child in node.children:
+            self._unindex_subtree(child)
 
     @classmethod
     def new(cls, name: str, hint: str = "") -> Vault:
@@ -275,42 +298,77 @@ class Vault:
             yield from self.iter_nodes(child)
 
     def find_by_id(self, node_id: str) -> VaultNode:
-        for node in self.iter_nodes():
-            if node.id == node_id:
-                return node
-        raise NodeNotFoundError(f"Node not found: {node_id}")
+        node = self._node_index.get(node_id)
+        if node is None:
+            self._rebuild_index()
+            node = self._node_index.get(node_id)
+        if node is None:
+            raise NodeNotFoundError(f"Node not found: {node_id}")
+        return node
 
     def find_parent(self, node_id: str) -> VaultNode | None:
         if node_id == self.root.id:
             return None
-        for node in self.iter_nodes():
-            if node.node_type == NodeType.GROUP:
-                for child in node.children:
-                    if child.id == node_id:
-                        return node
-        raise NodeNotFoundError(f"Node not found: {node_id}")
+        if node_id not in self._parent_index:
+            self._rebuild_index()
+        if node_id not in self._parent_index:
+            raise NodeNotFoundError(f"Node not found: {node_id}")
+        parent_id = self._parent_index[node_id]
+        if parent_id is None:
+            return None
+        parent = self._node_index.get(parent_id)
+        if parent is None:
+            self._rebuild_index()
+            parent_id = self._parent_index.get(node_id)
+            parent = self._node_index.get(parent_id) if parent_id is not None else None
+        return parent
 
     def get_path(self, node_id: str) -> list[VaultNode]:
-        # 深度优先递归回溯出从根节点到目标节点的完整层级路径，供面包屑导航与搜索高亮使用
-        def _dfs(current: VaultNode, trail: list[VaultNode]) -> list[VaultNode] | None:
-            trail.append(current)
-            if current.id == node_id:
-                return list(trail)
-            for child in current.children:
-                found = _dfs(child, trail)
-                if found is not None:
-                    return found
-            trail.pop()
-            return None
-
-        result = _dfs(self.root, [])
-        if result is None:
-            raise NodeNotFoundError(f"Node not found: {node_id}")
-        return result
+        # 基于父节点索引在 O(depth) 时间内回溯完整路径，缓存失效时自动重建
+        for attempt in range(2):
+            trail: list[VaultNode] = []
+            seen: set[str] = set()
+            cur_id: str | None = node_id
+            valid = True
+            while cur_id is not None:
+                if cur_id in seen:
+                    valid = False
+                    break
+                node = self._node_index.get(cur_id)
+                if node is None:
+                    valid = False
+                    break
+                seen.add(cur_id)
+                trail.append(node)
+                cur_id = self._parent_index.get(cur_id)
+            if valid and trail and trail[-1].id == self.root.id:
+                trail.reverse()
+                return trail
+            if attempt == 0:
+                self._rebuild_index()
+        raise NodeNotFoundError(f"Node not found: {node_id}")
 
     def is_ancestor(self, ancestor_id: str, node_id: str) -> bool:
-        path = self.get_path(node_id)
-        return any(item.id == ancestor_id for item in path)
+        for attempt in range(2):
+            if node_id not in self._node_index:
+                if attempt == 0:
+                    self._rebuild_index()
+                    continue
+                raise NodeNotFoundError(f"Node not found: {node_id}")
+            seen: set[str] = set()
+            cur_id: str | None = node_id
+            while cur_id is not None:
+                if cur_id == ancestor_id:
+                    return True
+                if cur_id in seen:
+                    break
+                seen.add(cur_id)
+                cur_id = self._parent_index.get(cur_id)
+            if attempt == 0 and cur_id is None and self.root.id not in seen:
+                self._rebuild_index()
+                continue
+            return False
+        raise NodeNotFoundError(f"Node not found: {node_id}")
 
     def add_child(self, parent_id: str, node: VaultNode, index: int = -1) -> VaultNode:
         parent = self.find_by_id(parent_id)
@@ -320,6 +378,7 @@ class Vault:
             parent.children.append(node)
         else:
             parent.children.insert(index, node)
+        self._index_subtree(node, parent.id)
         parent.touch()
         self.touch()
         return node
@@ -332,6 +391,7 @@ class Vault:
         for idx, child in enumerate(parent.children):
             if child.id == node_id:
                 removed = parent.children.pop(idx)
+                self._unindex_subtree(removed)
                 parent.touch()
                 self.touch()
                 return removed
@@ -374,10 +434,38 @@ class Vault:
         else:
             target_parent.children.insert(index, node)
 
+        self._parent_index[node_id] = target_parent.id
         old_parent.touch()
         target_parent.touch()
         node.touch()
         self.touch()
+
+    def reorder_typed_child(self, parent_id: str, node_id: str, new_typed_index: int) -> bool:
+        """在父节点的同类型子节点序列内调整某一项的顺序，不影响其他类型子节点的相对槽位。"""
+        parent = self.find_by_id(parent_id)
+        if parent.node_type != NodeType.GROUP:
+            raise InvalidTreeOperationError("Parent must be a group node.")
+        target = next((c for c in parent.children if c.id == node_id), None)
+        if target is None:
+            raise NodeNotFoundError(f"Node '{node_id}' is not a direct child of '{parent_id}'.")
+
+        typed_slots = [i for i, c in enumerate(parent.children) if c.node_type == target.node_type]
+        typed_nodes = [parent.children[i] for i in typed_slots]
+        old_typed_index = next(i for i, c in enumerate(typed_nodes) if c.id == node_id)
+
+        clamped_index = max(0, min(new_typed_index, len(typed_nodes) - 1))
+        if clamped_index == old_typed_index:
+            return False
+
+        moved = typed_nodes.pop(old_typed_index)
+        typed_nodes.insert(clamped_index, moved)
+        for slot, node in zip(typed_slots, typed_nodes):
+            parent.children[slot] = node
+
+        parent.touch()
+        moved.touch()
+        self.touch()
+        return True
 
     def stats(self) -> dict[str, int]:
         groups = 0

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from cipherbook.core.exceptions import InvalidTreeOperationError
+from cipherbook.core.exceptions import InvalidTreeOperationError, NodeNotFoundError
 from cipherbook.core.i18n import TRANSLATIONS, get_language, set_language
 from cipherbook.core.models import (
     FieldKind,
@@ -141,3 +141,68 @@ def test_i18n_translation_parity() -> None:
         assert [c.name for c in tpl_zh.children] == ["网址", "用户名 / 邮箱", "密码", "备注"]
     finally:
         set_language(prev)
+
+
+def test_reorder_typed_child_preserves_other_node_types() -> None:
+    vault = Vault.new("OrderVault")
+    grp = VaultNode.make_group("Group")
+    sub_a = VaultNode.make_group("SubA")
+    sub_b = VaultNode.make_group("SubB")
+    f1 = VaultNode.make_field("F1", "v1", FieldKind.TEXT)
+    f2 = VaultNode.make_field("F2", "v2", FieldKind.SECRET)
+    f3 = VaultNode.make_field("F3", "v3", FieldKind.URL)
+    doc = VaultNode.make_file("a.txt", "a.txt", b"hi", "text/plain")
+
+    grp.children.extend([sub_a, f1, f2, doc, f3, sub_b])
+    vault.add_child(vault.root.id, grp)
+
+    # Move f1 to last field slot -> other node type slots (sub_a, doc, sub_b) stay at indices 0, 3, 5
+    moved = vault.reorder_typed_child(grp.id, f1.id, 2)
+    assert moved is True
+    assert [c.id for c in grp.children] == [sub_a.id, f2.id, f3.id, doc.id, f1.id, sub_b.id]
+
+    # Moving to same index is a no-op returning False
+    assert vault.reorder_typed_child(grp.id, f1.id, 2) is False
+
+    # Out-of-bounds negative index clamps to first slot of that type
+    assert vault.reorder_typed_child(grp.id, f3.id, -10) is True
+    assert [c.id for c in grp.children if c.node_type == NodeType.FIELD] == [f3.id, f2.id, f1.id]
+
+    with pytest.raises(NodeNotFoundError):
+        vault.reorder_typed_child(grp.id, "missing-id", 0)
+
+
+def test_vault_index_consistency_and_fallback_rebuild() -> None:
+    vault = Vault.new("IndexVault")
+    g1 = VaultNode.make_group("G1")
+    g2 = VaultNode.make_group("G2")
+    leaf = VaultNode.make_field("Leaf", "secret", FieldKind.SECRET)
+    vault.add_child(vault.root.id, g1)
+    vault.add_child(g1.id, g2)
+    vault.add_child(g2.id, leaf)
+
+    assert vault.find_by_id(leaf.id) is leaf
+    assert vault.find_parent(leaf.id) is g2
+    assert [n.id for n in vault.get_path(leaf.id)] == [vault.root.id, g1.id, g2.id, leaf.id]
+    assert vault.is_ancestor(g1.id, leaf.id) is True
+    assert vault.is_ancestor(leaf.id, g1.id) is False
+
+    # Move updates parent index and path
+    vault.move_node(g2.id, vault.root.id)
+    assert vault.find_parent(g2.id) is vault.root
+    assert [n.id for n in vault.get_path(leaf.id)] == [vault.root.id, g2.id, leaf.id]
+    assert vault.is_ancestor(g1.id, leaf.id) is False
+
+    # Direct raw .children mutation triggers automatic index rebuild on miss
+    direct = VaultNode.make_field("DirectAdded", "val", FieldKind.TEXT)
+    g1.children.append(direct)
+    assert vault.find_by_id(direct.id) is direct
+    assert vault.find_parent(direct.id) is g1
+    assert [n.id for n in vault.get_path(direct.id)] == [vault.root.id, g1.id, direct.id]
+
+    # Removing subtree clears descendants from index
+    vault.remove_node(g2.id)
+    with pytest.raises(NodeNotFoundError):
+        vault.find_by_id(leaf.id)
+    with pytest.raises(NodeNotFoundError):
+        vault.find_parent(leaf.id)

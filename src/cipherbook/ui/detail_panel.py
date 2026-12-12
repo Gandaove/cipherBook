@@ -5,13 +5,39 @@ from __future__ import annotations
 import webbrowser
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QMimeData,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDragLeaveEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QIcon,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
+    QApplication,
     QFileDialog,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
+    QScrollArea,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -32,9 +58,10 @@ from qfluentwidgets import (
     TitleLabel,
     ToggleToolButton,
     ToolButton,
+    isDarkTheme,
 )
 
-from cipherbook.core.i18n import t
+from cipherbook.core.i18n import get_language, t
 from cipherbook.core.models import (
     FieldKind,
     NodeType,
@@ -85,12 +112,404 @@ TEXT_EXTENSIONS = frozenset(
     }
 )
 MAX_TEXT_PREVIEW_BYTES = 512 * 1024
+FIELD_REORDER_MIME = "application/x-cipherbook-field-id"
+
+_ICON_CACHE: dict[tuple[FluentIcon, bool], QIcon] = {}
+
+
+def _cached_icon(icon: FluentIcon) -> QIcon:
+    key = (icon, isDarkTheme())
+    cached = _ICON_CACHE.get(key)
+    if cached is None:
+        cached = icon.icon()
+        _ICON_CACHE[key] = cached
+    return cached
+
+
+class _FieldDragHandle(QLabel):
+    """Visual grip indicator (⋮⋮) paired with card-wide live vertical drag-and-drop."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__("⋮⋮", parent)
+        self.setObjectName("FieldDragHandle")
+        self.setFixedSize(22, 28)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setToolTip(t("detail.drag_reorder_tip"))
+
+
+class _DraggableFieldCard(SimpleCardWidget):
+    """Field card supporting live-sliding vertical reorder from its body or left grip."""
+
+    def __init__(self, field_id: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._field_id = field_id
+        self._drag_start_global: QPoint | None = None
+        self._drag_started = False
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setToolTip(t("detail.drag_reorder_tip"))
+
+    def register_drag_child(self, widget: QWidget) -> None:
+        widget.installEventFilter(self)
+
+    def _find_reorder_list(self) -> _ReorderableFieldList | None:
+        p = self.parentWidget()
+        while p is not None:
+            if isinstance(p, _ReorderableFieldList):
+                return p
+            p = p.parentWidget()
+        return None
+
+    def set_dragging_visual(self, active: bool) -> None:
+        if active:
+            accent = "#3B82F6" if isDarkTheme() else "#0F6CBD"
+            self.setStyleSheet(f"SimpleCardWidget {{ border: 1.5px solid {accent}; border-radius: 8px; }}")
+        else:
+            self.setStyleSheet("")
+
+    def eventFilter(self, watched, event) -> bool:
+        etype = event.type()
+        if etype == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._drag_start_global = event.globalPosition().toPoint()
+                self._drag_started = False
+        elif etype == QEvent.Type.MouseMove and isinstance(event, QMouseEvent):
+            if (event.buttons() & Qt.MouseButton.LeftButton) and (
+                self._drag_started or self._drag_start_global is not None
+            ):
+                cur_global = event.globalPosition().toPoint()
+                field_list = self._find_reorder_list()
+                if not self._drag_started and self._drag_start_global is not None:
+                    if (cur_global - self._drag_start_global).manhattanLength() >= QApplication.startDragDistance():
+                        if field_list is not None and field_list.begin_live_drag(self, self._drag_start_global):
+                            self._drag_started = True
+                            self._drag_start_global = None
+                if self._drag_started and field_list is not None:
+                    field_list.update_live_drag(cur_global)
+                    return True
+        elif etype == QEvent.Type.MouseButtonRelease and isinstance(event, QMouseEvent):
+            self._drag_start_global = None
+            if self._drag_started:
+                self._drag_started = False
+                field_list = self._find_reorder_list()
+                if field_list is not None:
+                    field_list.finish_live_drag()
+                return True
+        return super().eventFilter(watched, event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start_global = event.globalPosition().toPoint()
+            self._drag_started = False
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if (event.buttons() & Qt.MouseButton.LeftButton) and (
+            self._drag_started or self._drag_start_global is not None
+        ):
+            cur_global = event.globalPosition().toPoint()
+            field_list = self._find_reorder_list()
+            if not self._drag_started and self._drag_start_global is not None:
+                if (cur_global - self._drag_start_global).manhattanLength() >= QApplication.startDragDistance():
+                    if field_list is not None and field_list.begin_live_drag(self, self._drag_start_global):
+                        self._drag_started = True
+                        self._drag_start_global = None
+            if self._drag_started and field_list is not None:
+                field_list.update_live_drag(cur_global)
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._drag_start_global = None
+        if self._drag_started:
+            self._drag_started = False
+            field_list = self._find_reorder_list()
+            if field_list is not None:
+                field_list.finish_live_drag()
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        super().mouseReleaseEvent(event)
+
+
+class _ReorderableFieldList(QWidget):
+    """Vertical field card container with real-time sibling sliding animation during drag."""
+
+    reorder_requested = Signal(str, int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._cards: list[QWidget] = []
+        self._drop_slot: int | None = None
+
+        # Live interactive sliding state
+        self._dragging_card: _DraggableFieldCard | None = None
+        self._orig_index: int = -1
+        self._target_index: int = -1
+        self._other_cards: list[QWidget] = []
+        self._slot_y_for_dragged: list[int] = []
+        self._slot_top_margin: int = 8
+        self._slot_spacing: int = 12
+        self._drag_press_global_y: int = 0
+        self._drag_start_card_y: int = 0
+        self._drag_start_scroll_y: int = 0
+        self._last_global_pos: QPoint = QPoint()
+        self._placeholder_rect: QRect | None = None
+        self._animations: dict[int, QPropertyAnimation] = {}
+        self._autoscroll_timer = QTimer(self)
+        self._autoscroll_timer.setInterval(16)
+        self._autoscroll_timer.timeout.connect(self._on_autoscroll_tick)
+
+        self.setAcceptDrops(True)
+        handle_color = "#8A94A6" if isDarkTheme() else "#9CA3AF"
+        self.setStyleSheet(
+            f"_ReorderableFieldList {{ background: transparent; }}"
+            f"QLabel#FieldDragHandle {{ color: {handle_color}; font-size: 15px; font-weight: 700; "
+            f"background: transparent; border-radius: 4px; }}"
+            f"QLabel#FieldDragHandle:hover {{ background-color: rgba(128, 128, 128, 0.14); }}"
+        )
+        self._list_layout = QVBoxLayout(self)
+        self._list_layout.setContentsMargins(0, 8, 0, 8)
+        self._list_layout.setSpacing(12)
+
+    def _find_scroll_area(self) -> QScrollArea | None:
+        p = self.parentWidget()
+        while p is not None:
+            if isinstance(p, QScrollArea):
+                return p
+            p = p.parentWidget()
+        return None
+
+    def _current_scroll_y(self) -> int:
+        sa = self._find_scroll_area()
+        return sa.verticalScrollBar().value() if sa is not None else 0
+
+    def begin_live_drag(self, card: _DraggableFieldCard, start_global_pos: QPoint) -> bool:
+        if len(self._cards) <= 1 or card not in self._cards:
+            return False
+        self._orig_index = self._cards.index(card)
+        self._target_index = self._orig_index
+        self._dragging_card = card
+        self._other_cards = [c for c in self._cards if c is not card]
+        self._slot_top_margin = self._cards[0].geometry().top()
+        self._slot_spacing = self._list_layout.spacing()
+        self._drag_press_global_y = start_global_pos.y()
+        self._drag_start_card_y = card.y()
+        self._drag_start_scroll_y = self._current_scroll_y()
+        self._last_global_pos = start_global_pos
+
+        # 预先计算拖拽卡处于每个目标槽位时的精确 Y 起点，支持不同高度字段卡互换
+        slot_ys: list[int] = []
+        for k in range(len(self._cards)):
+            ordered = self._other_cards[:k] + [card] + self._other_cards[k:]
+            y = self._slot_top_margin
+            for c in ordered:
+                if c is card:
+                    slot_ys.append(y)
+                    break
+                y += c.height() + self._slot_spacing
+        self._slot_y_for_dragged = slot_ys
+
+        self.setMinimumHeight(self.height())
+        self._list_layout.setEnabled(False)
+        card.raise_()
+        card.set_dragging_visual(True)
+        self._placeholder_rect = QRect(card.geometry())
+        self._autoscroll_timer.start()
+        self.update()
+        return True
+
+    def update_live_drag(self, cur_global_pos: QPoint) -> None:
+        card = self._dragging_card
+        if card is None:
+            return
+        self._last_global_pos = cur_global_pos
+        scroll_dy = self._current_scroll_y() - self._drag_start_scroll_y
+        dy = (cur_global_pos.y() - self._drag_press_global_y) + scroll_dy
+        max_y = max(0, self.height() - card.height())
+        new_y = max(0, min(self._drag_start_card_y + dy, max_y))
+        card.move(card.x(), new_y)
+
+        dragged_center_y = new_y + card.height() / 2.0
+        best_idx = min(
+            range(len(self._slot_y_for_dragged)),
+            key=lambda idx: abs(dragged_center_y - (self._slot_y_for_dragged[idx] + card.height() / 2.0)),
+        )
+        if best_idx != self._target_index:
+            cur_dist = abs(
+                dragged_center_y - (self._slot_y_for_dragged[self._target_index] + card.height() / 2.0)
+            )
+            best_dist = abs(
+                dragged_center_y - (self._slot_y_for_dragged[best_idx] + card.height() / 2.0)
+            )
+            if cur_dist - best_dist >= 6.0 or best_dist < 8.0:
+                self._target_index = best_idx
+                self._animate_siblings_for_target(best_idx)
+        self.update()
+
+    def _animate_siblings_for_target(self, target_idx: int) -> None:
+        card = self._dragging_card
+        if card is None:
+            return
+        ordered = self._other_cards[:target_idx] + [card] + self._other_cards[target_idx:]
+        y = self._slot_top_margin
+        for c in ordered:
+            h = c.height()
+            target_rect = QRect(c.x(), y, c.width(), h)
+            if c is card:
+                self._placeholder_rect = target_rect
+            else:
+                key = id(c)
+                prev_anim = self._animations.pop(key, None)
+                if prev_anim is not None:
+                    prev_anim.stop()
+                if c.geometry() != target_rect:
+                    anim = QPropertyAnimation(c, b"geometry", self)
+                    anim.setDuration(150)
+                    anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                    anim.setStartValue(c.geometry())
+                    anim.setEndValue(target_rect)
+                    anim.start()
+                    self._animations[key] = anim
+            y += h + self._slot_spacing
+
+    def _on_autoscroll_tick(self) -> None:
+        if self._dragging_card is None:
+            self._autoscroll_timer.stop()
+            return
+        sa = self._find_scroll_area()
+        if sa is None:
+            return
+        vp = sa.viewport()
+        bar = sa.verticalScrollBar()
+        vp_y = vp.mapFromGlobal(self._last_global_pos).y()
+        edge = 48
+        step = 0
+        if vp_y < edge and bar.value() > bar.minimum():
+            step = -max(3, min(12, int((edge - max(0, vp_y)) / 4)))
+        elif vp_y > vp.height() - edge and bar.value() < bar.maximum():
+            step = max(3, min(12, int((vp_y - (vp.height() - edge)) / 4)))
+        if step != 0:
+            bar.setValue(bar.value() + step)
+            self.update_live_drag(self._last_global_pos)
+
+    def finish_live_drag(self, *, cancel: bool = False) -> None:
+        card = self._dragging_card
+        if card is None:
+            return
+        self._autoscroll_timer.stop()
+        for anim in self._animations.values():
+            anim.stop()
+        self._animations.clear()
+
+        orig = self._orig_index
+        target = self._target_index
+        field_id = str(card.property("field_id") or "")
+
+        card.set_dragging_visual(False)
+        self._dragging_card = None
+        self._other_cards = []
+        self._slot_y_for_dragged = []
+        self._placeholder_rect = None
+        self._list_layout.setEnabled(True)
+        self.setMinimumHeight(0)
+        self.update()
+
+        if not cancel and target != orig and field_id:
+            slot = target + 1 if target > orig else target
+            QTimer.singleShot(0, lambda fid=field_id, s=slot: self.reorder_requested.emit(fid, s))
+        else:
+            self._list_layout.activate()
+
+    def add_field_card(self, field_id: str, card: QWidget) -> None:
+        card.setProperty("field_id", field_id)
+        self._cards.append(card)
+        self._list_layout.addWidget(card)
+
+    def compute_drop_slot(self, pos: QPoint) -> int:
+        for i, card in enumerate(self._cards):
+            if pos.y() < card.geometry().center().y():
+                return i
+        return len(self._cards)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasFormat(FIELD_REORDER_MIME):
+            self._drop_slot = self.compute_drop_slot(event.position().toPoint())
+            self.update()
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        if event.mimeData().hasFormat(FIELD_REORDER_MIME):
+            slot = self.compute_drop_slot(event.position().toPoint())
+            if slot != self._drop_slot:
+                self._drop_slot = slot
+                self.update()
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
+        if self._drop_slot is not None:
+            self._drop_slot = None
+            self.update()
+        super().dragLeaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._placeholder_rect is not None:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            accent = QColor("#3B82F6" if isDarkTheme() else "#0F6CBD")
+            fill = QColor(accent)
+            fill.setAlpha(28 if isDarkTheme() else 18)
+            painter.setBrush(fill)
+            painter.setPen(QPen(accent, 1.5, Qt.PenStyle.DashLine))
+            painter.drawRoundedRect(self._placeholder_rect.adjusted(1, 1, -1, -1), 8, 8)
+            painter.end()
+            return
+
+        slot = self._drop_slot
+        if slot is None or not self._cards:
+            return
+        if slot <= 0:
+            y = max(4, self._cards[0].geometry().top() - 4)
+        elif slot >= len(self._cards):
+            y = min(self.height() - 4, self._cards[-1].geometry().bottom() + 4)
+        else:
+            y = (self._cards[slot - 1].geometry().bottom() + self._cards[slot].geometry().top()) // 2
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        accent = QColor("#3B82F6" if isDarkTheme() else "#0F6CBD")
+        painter.setPen(QPen(accent, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(8, y, max(20, self.width() - 8), y)
+        painter.setBrush(accent)
+        painter.drawEllipse(QPoint(8, y), 4, 4)
+        painter.drawEllipse(QPoint(max(20, self.width() - 8), y), 4, 4)
+        painter.end()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if event.mimeData().hasFormat(FIELD_REORDER_MIME):
+            raw = bytes(event.mimeData().data(FIELD_REORDER_MIME)).decode("utf-8", errors="ignore")
+            slot = self.compute_drop_slot(event.position().toPoint())
+            self._drop_slot = None
+            self.update()
+            if raw:
+                QTimer.singleShot(0, lambda fid=raw, s=slot: self.reorder_requested.emit(fid, s))
+            event.acceptProposedAction()
+            return
+        super().dropEvent(event)
 
 
 class VaultDetailPanel(QWidget):
     """Right-side recursive detail & editor view."""
 
     node_navigate = Signal(str)
+    back_requested = Signal()
     tree_mutated = Signal()
     copy_requested = Signal(str, bool)
 
@@ -99,36 +518,101 @@ class VaultDetailPanel(QWidget):
         self._vault: Vault | None = None
         self._current_node_id: str | None = None
         self._updating_breadcrumb = False
+        self._field_list_widget: _ReorderableFieldList | None = None
+        self._group_pages: dict[str, tuple[tuple, SmoothScrollArea, _ReorderableFieldList | None]] = {}
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 14, 10)
         layout.setSpacing(10)
 
-        # Breadcrumb navigation
+        # Back button + Breadcrumb navigation
+        nav_row = QHBoxLayout()
+        nav_row.setSpacing(8)
+        self.backBtn = ToolButton(FluentIcon.LEFT_ARROW, self)
+        self.backBtn.setToolTip(t("detail.back_parent_tip"))
+        self.backBtn.setEnabled(False)
+        self.backBtn.clicked.connect(self.back_requested.emit)
         self.breadcrumb = BreadcrumbBar(self)
         self.breadcrumb.currentItemChanged.connect(self._on_breadcrumb_clicked)
-        layout.addWidget(self.breadcrumb)
+        nav_row.addWidget(self.backBtn)
+        nav_row.addWidget(self.breadcrumb, 1)
+        layout.addLayout(nav_row)
 
-        # Scroll area for cards
-        self.scroll = SmoothScrollArea(self)
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        layout.addWidget(self.scroll, 1)
+        # 使用常驻 QStackedWidget 页面池替代拆装 QScrollArea，彻底消除切层闪窗与重布局卡顿
+        self.pageStack = QStackedWidget(self)
+        self.pageStack.setStyleSheet("QStackedWidget { background: transparent; border: none; }")
+        self._transientScroll = self._create_scroll_area()
+        self.pageStack.addWidget(self._transientScroll)
+        layout.addWidget(self.pageStack, 1)
 
-        self._content_widget = QWidget()
+        self._content_widget = QWidget(self._transientScroll)
         self._content_widget.setStyleSheet("background: transparent;")
-        self.scroll.setWidget(self._content_widget)
+        self._transientScroll.setWidget(self._content_widget)
+
+    def _create_scroll_area(self) -> SmoothScrollArea:
+        sa = SmoothScrollArea(self.pageStack)
+        sa.setWidgetResizable(True)
+        sa.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        v_smooth = getattr(getattr(sa, "scrollDelagate", None), "verticalSmoothScroll", None)
+        if v_smooth is not None:
+            for eng_name in ("fixedStepScrollEngine", "adaptiveScrollEngine"):
+                eng = getattr(v_smooth, eng_name, None)
+                if eng is not None:
+                    eng.duration = 150
+                    eng.stepRatio = 1.8
+        return sa
+
+    @property
+    def scroll(self) -> SmoothScrollArea:
+        cur = self.pageStack.currentWidget()
+        return cur if isinstance(cur, SmoothScrollArea) else self._transientScroll
 
     @property
     def current_node_id(self) -> str | None:
         return self._current_node_id
 
+    def invalidate_cache(self) -> None:
+        if self.pageStack.currentWidget() is not self._transientScroll:
+            self.pageStack.setCurrentWidget(self._transientScroll)
+        for _, page, _ in list(self._group_pages.values()):
+            self.pageStack.removeWidget(page)
+            page.hide()
+            page.deleteLater()
+        self._group_pages.clear()
+
+    @staticmethod
+    def _group_fingerprint(group: VaultNode) -> tuple:
+        return (
+            group.id,
+            group.name,
+            group.updated_at,
+            isDarkTheme(),
+            get_language(),
+            tuple(
+                (
+                    c.id,
+                    c.node_type,
+                    c.name,
+                    c.value,
+                    c.field_kind,
+                    tuple(c.tags),
+                    c.note,
+                    c.size,
+                    len(c.children),
+                )
+                for c in group.children
+            ),
+        )
+
     def retranslate_ui(self) -> None:
+        self.backBtn.setToolTip(t("detail.back_parent_tip"))
+        self.invalidate_cache()
         if self._vault is not None and self._current_node_id is not None:
             self.show_node(self._current_node_id)
 
     def set_vault(self, vault: Vault | None, node_id: str | None = None) -> None:
         self._vault = vault
+        self.invalidate_cache()
         if vault is None:
             self._current_node_id = None
             self._clear_content()
@@ -146,33 +630,103 @@ class VaultDetailPanel(QWidget):
             path_nodes = [self._vault.root]
 
         self._current_node_id = node.id
+        self._field_list_widget = None
+        self.backBtn.setEnabled(node.id != self._vault.root.id)
         self._update_breadcrumb(path_nodes)
 
-        # Rebuild content widget cleanly
-        container = QWidget()
-        container.setStyleSheet("background: transparent;")
-        vbox = QVBoxLayout(container)
-        vbox.setContentsMargins(2, 2, 10, 20)
-        vbox.setSpacing(14)
+        self.pageStack.setUpdatesEnabled(False)
+        try:
+            if node.node_type == NodeType.GROUP:
+                fp = self._group_fingerprint(node)
+                cached = self._group_pages.get(node.id)
+                if cached is not None and cached[0] == fp:
+                    # 命中页面池直接切换栈页，无父级拆装与闪窗，耗时 <1ms
+                    self._group_pages[node.id] = self._group_pages.pop(node.id)
+                    _, page, field_list = cached
+                    for tb in page.findChildren(ToggleToolButton):
+                        if tb.isChecked():
+                            tb.setChecked(False)
+                    page.verticalScrollBar().setValue(0)
+                    self._content_widget = page.widget() or self._content_widget
+                    self._field_list_widget = field_list
+                    self.pageStack.setCurrentWidget(page)
+                    return
 
-        if node.node_type == NodeType.GROUP:
-            self._render_group_view(node, vbox)
-        elif node.node_type == NodeType.FIELD:
-            self._render_field_view(node, vbox)
-        elif node.node_type == NodeType.FILE:
-            self._render_file_view(node, vbox)
+                if cached is not None:
+                    _, stale_page, _ = self._group_pages.pop(node.id)
+                    if self.pageStack.currentWidget() is stale_page:
+                        self.pageStack.setCurrentWidget(self._transientScroll)
+                    self.pageStack.removeWidget(stale_page)
+                    stale_page.hide()
+                    stale_page.deleteLater()
 
-        vbox.addStretch(1)
-        self._content_widget = container
-        self.scroll.setWidget(container)
+                page = self._create_scroll_area()
+                container = QWidget(page)
+                container.setUpdatesEnabled(False)
+                container.setStyleSheet("background: transparent;")
+                vbox = QVBoxLayout(container)
+                vbox.setContentsMargins(2, 2, 10, 20)
+                vbox.setSpacing(14)
+                self._render_group_view(node, vbox, container)
+                vbox.addStretch(1)
+                container.setUpdatesEnabled(True)
+
+                page.setWidget(container)
+                self.pageStack.addWidget(page)
+                self._content_widget = container
+                self._group_pages[node.id] = (fp, page, self._field_list_widget)
+                while len(self._group_pages) > 24:
+                    oldest_key = next(iter(self._group_pages))
+                    _, evicted_page, _ = self._group_pages.pop(oldest_key)
+                    if evicted_page is not page:
+                        self.pageStack.removeWidget(evicted_page)
+                        evicted_page.hide()
+                        evicted_page.deleteLater()
+
+                self.pageStack.setCurrentWidget(page)
+                return
+
+            # FIELD / FILE 等瞬态详情页在 _transientScroll 内部直接构建
+            old = self._transientScroll.takeWidget()
+            if old is not None:
+                old.hide()
+                old.deleteLater()
+
+            container = QWidget(self._transientScroll)
+            container.setUpdatesEnabled(False)
+            container.setStyleSheet("background: transparent;")
+            vbox = QVBoxLayout(container)
+            vbox.setContentsMargins(2, 2, 10, 20)
+            vbox.setSpacing(14)
+
+            if node.node_type == NodeType.FIELD:
+                self._render_field_view(node, vbox, container)
+            elif node.node_type == NodeType.FILE:
+                self._render_file_view(node, vbox, container)
+
+            vbox.addStretch(1)
+            container.setUpdatesEnabled(True)
+            self._content_widget = container
+            self._transientScroll.setWidget(container)
+            self._transientScroll.verticalScrollBar().setValue(0)
+            self.pageStack.setCurrentWidget(self._transientScroll)
+        finally:
+            self.pageStack.setUpdatesEnabled(True)
 
     def _clear_content(self) -> None:
+        self.backBtn.setEnabled(False)
         self._updating_breadcrumb = True
         self.breadcrumb.clear()
         self._updating_breadcrumb = False
-        empty = QWidget()
+        self.pageStack.setCurrentWidget(self._transientScroll)
+        old = self._transientScroll.takeWidget()
+        if old is not None:
+            old.hide()
+            old.deleteLater()
+        empty = QWidget(self._transientScroll)
         empty.setStyleSheet("background: transparent;")
-        self.scroll.setWidget(empty)
+        self._content_widget = empty
+        self._transientScroll.setWidget(empty)
 
     def _update_breadcrumb(self, path_nodes: list[VaultNode]) -> None:
         # BreadcrumbBar.addItem 会改变当前项信号，用防重入标记避免触发循环跳转
@@ -196,13 +750,13 @@ class VaultDetailPanel(QWidget):
     # ------------------------------------------------------------------
     # GROUP VIEW
     # ------------------------------------------------------------------
-    def _render_group_view(self, group: VaultNode, vbox: QVBoxLayout) -> None:
+    def _render_group_view(self, group: VaultNode, vbox: QVBoxLayout, container: QWidget) -> None:
         direct_groups = [c for c in group.children if c.node_type == NodeType.GROUP]
         direct_fields = [c for c in group.children if c.node_type == NodeType.FIELD]
         direct_files = [c for c in group.children if c.node_type == NodeType.FILE]
 
         # Header card
-        hdr_card = SimpleCardWidget(self)
+        hdr_card = SimpleCardWidget(container)
         hdr_l = QVBoxLayout(hdr_card)
         hdr_l.setContentsMargins(20, 18, 20, 18)
         hdr_l.setSpacing(10)
@@ -221,10 +775,10 @@ class VaultDetailPanel(QWidget):
         top_row.addLayout(title_col, 1)
 
         if self._vault and group.id != self._vault.root.id:
-            rename_btn = ToolButton(FluentIcon.EDIT, hdr_card)
+            rename_btn = ToolButton(_cached_icon(FluentIcon.EDIT), hdr_card)
             rename_btn.setToolTip(t("detail.rename_group_tip"))
             rename_btn.clicked.connect(lambda: self._rename_node(group.id))
-            export_btn = ToolButton(FluentIcon.SAVE_AS, hdr_card)
+            export_btn = ToolButton(_cached_icon(FluentIcon.SAVE_AS), hdr_card)
             export_btn.setToolTip(t("detail.export_group_tip"))
             export_btn.clicked.connect(lambda: self._export_node(group.id))
             top_row.addWidget(rename_btn)
@@ -235,11 +789,11 @@ class VaultDetailPanel(QWidget):
         # Quick action bar
         actions_row = QHBoxLayout()
         actions_row.setSpacing(8)
-        add_field_btn = PushButton(FluentIcon.ADD, t("detail.btn_field"), hdr_card)
-        add_secret_btn = PushButton(FluentIcon.VPN, t("detail.btn_secret"), hdr_card)
-        add_group_btn = PushButton(FluentIcon.FOLDER_ADD, t("detail.btn_subgroup"), hdr_card)
-        add_file_btn = PushButton(FluentIcon.DOCUMENT, t("detail.btn_import_file"), hdr_card)
-        add_dir_btn = PushButton(FluentIcon.FOLDER, t("detail.btn_import_folder"), hdr_card)
+        add_field_btn = PushButton(_cached_icon(FluentIcon.ADD), t("detail.btn_field"), hdr_card)
+        add_secret_btn = PushButton(_cached_icon(FluentIcon.VPN), t("detail.btn_secret"), hdr_card)
+        add_group_btn = PushButton(_cached_icon(FluentIcon.FOLDER_ADD), t("detail.btn_subgroup"), hdr_card)
+        add_file_btn = PushButton(_cached_icon(FluentIcon.DOCUMENT), t("detail.btn_import_file"), hdr_card)
+        add_dir_btn = PushButton(_cached_icon(FluentIcon.FOLDER), t("detail.btn_import_folder"), hdr_card)
 
         add_field_btn.clicked.connect(lambda: self._add_field(group.id, FieldKind.TEXT))
         add_secret_btn.clicked.connect(lambda: self._add_field(group.id, FieldKind.SECRET))
@@ -254,22 +808,28 @@ class VaultDetailPanel(QWidget):
         vbox.addWidget(hdr_card)
 
         if direct_fields:
-            vbox.addWidget(StrongBodyLabel(t("detail.sec_fields"), self))
+            vbox.addWidget(StrongBodyLabel(t("detail.sec_fields"), container))
+            field_list = _ReorderableFieldList(container)
             for fld in direct_fields:
-                vbox.addWidget(self._build_field_row_card(fld))
+                field_list.add_field_card(fld.id, self._build_field_row_card(fld, field_list))
+            field_list.reorder_requested.connect(
+                lambda fid, slot, gid=group.id: self._reorder_field(gid, fid, slot)
+            )
+            self._field_list_widget = field_list
+            vbox.addWidget(field_list)
 
         if direct_files:
-            vbox.addWidget(StrongBodyLabel(t("detail.sec_files"), self))
+            vbox.addWidget(StrongBodyLabel(t("detail.sec_files"), container))
             for file_node in direct_files:
-                vbox.addWidget(self._build_file_row_card(file_node))
+                vbox.addWidget(self._build_file_row_card(file_node, container))
 
         if direct_groups:
-            vbox.addWidget(StrongBodyLabel(t("detail.sec_subgroups"), self))
+            vbox.addWidget(StrongBodyLabel(t("detail.sec_subgroups"), container))
             for sub in direct_groups:
-                vbox.addWidget(self._build_subgroup_row_card(sub))
+                vbox.addWidget(self._build_subgroup_row_card(sub, container))
 
         if not direct_fields and not direct_files and not direct_groups:
-            empty_card = SimpleCardWidget(self)
+            empty_card = SimpleCardWidget(container)
             empty_l = QVBoxLayout(empty_card)
             empty_l.setContentsMargins(24, 28, 24, 28)
             empty_l.addWidget(SubtitleLabel(t("detail.empty_title"), empty_card))
@@ -278,8 +838,8 @@ class VaultDetailPanel(QWidget):
             empty_l.addWidget(empty_desc)
             vbox.addWidget(empty_card)
 
-    def _build_field_row_card(self, fld: VaultNode) -> QWidget:
-        card = SimpleCardWidget(self)
+    def _build_field_row_card(self, fld: VaultNode, parent: QWidget | None = None) -> QWidget:
+        card = _DraggableFieldCard(fld.id, parent or self)
         row = QHBoxLayout(card)
         row.setContentsMargins(16, 12, 14, 12)
         row.setSpacing(12)
@@ -291,7 +851,11 @@ class VaultDetailPanel(QWidget):
             FieldKind.TEXT: FluentIcon.TAG,
         }.get(fld.field_kind, FluentIcon.TAG)
 
-        icon_btn = ToolButton(kind_icon, card)
+        drag_handle = _FieldDragHandle(card)
+        card.register_drag_child(drag_handle)
+        row.addWidget(drag_handle)
+
+        icon_btn = ToolButton(_cached_icon(kind_icon), card)
         icon_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         icon_btn.setToolTip(t("detail.view_field_tip"))
         icon_btn.clicked.connect(lambda: self.node_navigate.emit(fld.id))
@@ -303,15 +867,21 @@ class VaultDetailPanel(QWidget):
         name_lbl = ClickableLabel(fld.name, card)
         name_lbl.setToolTip(t("detail.view_field_tip"))
         name_lbl.clicked.connect(lambda: self.node_navigate.emit(fld.id))
+        card.register_drag_child(name_lbl)
         name_row.addWidget(name_lbl)
         if fld.tags:
-            name_row.addWidget(CaptionLabel(" · ".join(f"#{tag}" for tag in fld.tags), card))
+            tags_lbl = CaptionLabel(" · ".join(f"#{tag}" for tag in fld.tags), card)
+            tags_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
+            card.register_drag_child(tags_lbl)
+            name_row.addWidget(tags_lbl)
         name_row.addStretch(1)
         text_col.addLayout(name_row)
 
         val_label = BodyLabel("", card)
-        val_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        val_label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        val_label.setCursor(Qt.CursorShape.OpenHandCursor)
         val_label.setWordWrap(True)
+        card.register_drag_child(val_label)
 
         if fld.field_kind == FieldKind.SECRET:
             val_label.setText("••••••••••••" if fld.value else t("common.empty"))
@@ -327,7 +897,7 @@ class VaultDetailPanel(QWidget):
         row.addLayout(text_col, 1)
 
         if fld.field_kind == FieldKind.SECRET and fld.value:
-            eye_btn = ToggleToolButton(FluentIcon.VIEW, card)
+            eye_btn = ToggleToolButton(_cached_icon(FluentIcon.VIEW), card)
             eye_btn.setToolTip(t("detail.toggle_secret_tip"))
 
             def _toggle_secret(checked: bool) -> None:
@@ -338,12 +908,12 @@ class VaultDetailPanel(QWidget):
             row.addWidget(eye_btn)
 
         if fld.field_kind == FieldKind.URL and fld.value.strip():
-            open_url_btn = ToolButton(FluentIcon.GLOBE, card)
+            open_url_btn = ToolButton(_cached_icon(FluentIcon.GLOBE), card)
             open_url_btn.setToolTip(t("detail.open_url_tip"))
             open_url_btn.clicked.connect(lambda: self._open_url(fld.value))
             row.addWidget(open_url_btn)
 
-        copy_btn = ToolButton(FluentIcon.COPY, card)
+        copy_btn = ToolButton(_cached_icon(FluentIcon.COPY), card)
         copy_btn.setToolTip(
             t("detail.copy_secret_tip")
             if fld.field_kind == FieldKind.SECRET
@@ -354,25 +924,25 @@ class VaultDetailPanel(QWidget):
         )
         row.addWidget(copy_btn)
 
-        edit_btn = ToolButton(FluentIcon.EDIT, card)
+        edit_btn = ToolButton(_cached_icon(FluentIcon.EDIT), card)
         edit_btn.setToolTip(t("detail.edit_field_tip"))
         edit_btn.clicked.connect(lambda: self._edit_field(fld.id))
         row.addWidget(edit_btn)
 
-        del_btn = ToolButton(FluentIcon.DELETE, card)
+        del_btn = ToolButton(_cached_icon(FluentIcon.DELETE), card)
         del_btn.setToolTip(t("detail.delete_field_tip"))
         del_btn.clicked.connect(lambda: self._delete_node(fld.id))
         row.addWidget(del_btn)
         return card
 
-    def _build_file_row_card(self, file_node: VaultNode) -> QWidget:
-        card = SimpleCardWidget(self)
+    def _build_file_row_card(self, file_node: VaultNode, parent: QWidget | None = None) -> QWidget:
+        card = SimpleCardWidget(parent or self)
         row = QHBoxLayout(card)
         row.setContentsMargins(16, 12, 14, 12)
         row.setSpacing(12)
 
         icon = FluentIcon.PHOTO if file_node.mime_type.startswith("image/") else FluentIcon.DOCUMENT
-        icon_btn = ToolButton(icon, card)
+        icon_btn = ToolButton(_cached_icon(icon), card)
         icon_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         icon_btn.setToolTip(t("detail.open_preview_tip"))
         icon_btn.clicked.connect(lambda: self.node_navigate.emit(file_node.id))
@@ -392,12 +962,12 @@ class VaultDetailPanel(QWidget):
         col.addWidget(meta_lbl)
         row.addLayout(col, 1)
 
-        view_btn = PushButton(FluentIcon.VIEW, t("detail.preview_btn"), card)
+        view_btn = PushButton(_cached_icon(FluentIcon.VIEW), t("detail.preview_btn"), card)
         view_btn.clicked.connect(lambda: self.node_navigate.emit(file_node.id))
-        save_btn = ToolButton(FluentIcon.SAVE_AS, card)
+        save_btn = ToolButton(_cached_icon(FluentIcon.SAVE_AS), card)
         save_btn.setToolTip(t("detail.save_as_tip"))
         save_btn.clicked.connect(lambda: self._save_single_file(file_node))
-        del_btn = ToolButton(FluentIcon.DELETE, card)
+        del_btn = ToolButton(_cached_icon(FluentIcon.DELETE), card)
         del_btn.setToolTip(t("detail.delete_file_tip"))
         del_btn.clicked.connect(lambda: self._delete_node(file_node.id))
 
@@ -406,13 +976,13 @@ class VaultDetailPanel(QWidget):
         row.addWidget(del_btn)
         return card
 
-    def _build_subgroup_row_card(self, sub: VaultNode) -> QWidget:
-        card = SimpleCardWidget(self)
+    def _build_subgroup_row_card(self, sub: VaultNode, parent: QWidget | None = None) -> QWidget:
+        card = SimpleCardWidget(parent or self)
         row = QHBoxLayout(card)
         row.setContentsMargins(16, 12, 14, 12)
         row.setSpacing(12)
 
-        icon_btn = ToolButton(FluentIcon.FOLDER, card)
+        icon_btn = ToolButton(_cached_icon(FluentIcon.FOLDER), card)
         icon_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         icon_btn.setToolTip(t("detail.enter_group_tip"))
         icon_btn.clicked.connect(lambda: self.node_navigate.emit(sub.id))
@@ -429,9 +999,9 @@ class VaultDetailPanel(QWidget):
         col.addWidget(sub_meta)
         row.addLayout(col, 1)
 
-        enter_btn = PushButton(FluentIcon.RIGHT_ARROW, t("detail.enter_btn"), card)
+        enter_btn = PushButton(_cached_icon(FluentIcon.RIGHT_ARROW), t("detail.enter_btn"), card)
         enter_btn.clicked.connect(lambda: self.node_navigate.emit(sub.id))
-        del_btn = ToolButton(FluentIcon.DELETE, card)
+        del_btn = ToolButton(_cached_icon(FluentIcon.DELETE), card)
         del_btn.setToolTip(t("detail.delete_group_tip"))
         del_btn.clicked.connect(lambda: self._delete_node(sub.id))
 
@@ -442,8 +1012,8 @@ class VaultDetailPanel(QWidget):
     # ------------------------------------------------------------------
     # FIELD DETAIL VIEW
     # ------------------------------------------------------------------
-    def _render_field_view(self, fld: VaultNode, vbox: QVBoxLayout) -> None:
-        card = SimpleCardWidget(self)
+    def _render_field_view(self, fld: VaultNode, vbox: QVBoxLayout, container: QWidget) -> None:
+        card = SimpleCardWidget(container)
         layout = QVBoxLayout(card)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
@@ -536,8 +1106,8 @@ class VaultDetailPanel(QWidget):
     # ------------------------------------------------------------------
     # FILE DETAIL & IN-MEMORY ZERO-DISK PREVIEW
     # ------------------------------------------------------------------
-    def _render_file_view(self, file_node: VaultNode, vbox: QVBoxLayout) -> None:
-        meta_card = SimpleCardWidget(self)
+    def _render_file_view(self, file_node: VaultNode, vbox: QVBoxLayout, container: QWidget) -> None:
+        meta_card = SimpleCardWidget(container)
         meta_l = QVBoxLayout(meta_card)
         meta_l.setContentsMargins(20, 18, 20, 18)
         meta_l.setSpacing(10)
@@ -581,7 +1151,7 @@ class VaultDetailPanel(QWidget):
         vbox.addWidget(meta_card)
 
         # 直接从内存字节流解码预览图片或 UTF-8 文本，不在磁盘生成任何明文临时文件
-        preview_card = SimpleCardWidget(self)
+        preview_card = SimpleCardWidget(container)
         prev_l = QVBoxLayout(preview_card)
         prev_l.setContentsMargins(20, 16, 20, 18)
         prev_l.setSpacing(10)
@@ -635,6 +1205,21 @@ class VaultDetailPanel(QWidget):
     # ------------------------------------------------------------------
     # MUTATION HELPERS
     # ------------------------------------------------------------------
+    def _reorder_field(self, group_id: str, field_id: str, target_slot: int) -> None:
+        if self._vault is None:
+            return
+        group = self._vault.find_by_id(group_id)
+        direct_fields = [c for c in group.children if c.node_type == NodeType.FIELD]
+        old_index = next((i for i, c in enumerate(direct_fields) if c.id == field_id), -1)
+        if old_index < 0:
+            return
+        new_index = target_slot - 1 if target_slot > old_index else target_slot
+        if not self._vault.reorder_typed_child(group_id, field_id, new_index):
+            return
+        self.invalidate_cache()
+        self.tree_mutated.emit()
+        self.show_node(group_id)
+
     def _add_field(self, parent_id: str, kind: FieldKind) -> None:
         if self._vault is None:
             return
@@ -649,6 +1234,7 @@ class VaultDetailPanel(QWidget):
             tags=dlg.field_tags(),
         )
         self._vault.add_child(parent_id, node)
+        self.invalidate_cache()
         self.tree_mutated.emit()
         self.show_node(parent_id)
 
@@ -674,6 +1260,7 @@ class VaultDetailPanel(QWidget):
         fld.note = dlg.field_note()
         fld.touch()
         self._vault.touch()
+        self.invalidate_cache()
         self.tree_mutated.emit()
         if self._current_node_id:
             self.show_node(self._current_node_id)
@@ -686,6 +1273,7 @@ class VaultDetailPanel(QWidget):
             return
         group = create_template_group(dlg.template_key(), dlg.group_name())
         self._vault.add_child(parent_id, group)
+        self.invalidate_cache()
         self.tree_mutated.emit()
         self.node_navigate.emit(group.id)
 
@@ -699,6 +1287,7 @@ class VaultDetailPanel(QWidget):
             return
         for p in paths:
             self._vault.add_child(parent_id, import_file_node(Path(p)))
+        self.invalidate_cache()
         self.tree_mutated.emit()
         self.show_node(parent_id)
 
@@ -710,6 +1299,7 @@ class VaultDetailPanel(QWidget):
             return
         group = import_directory_node(Path(folder))
         self._vault.add_child(parent_id, group)
+        self.invalidate_cache()
         self.tree_mutated.emit()
         self.node_navigate.emit(group.id)
 
@@ -721,6 +1311,7 @@ class VaultDetailPanel(QWidget):
         if not dlg.exec():
             return
         self._vault.rename_node(node_id, dlg.new_name())
+        self.invalidate_cache()
         self.tree_mutated.emit()
         self.show_node(node_id)
 
@@ -740,6 +1331,7 @@ class VaultDetailPanel(QWidget):
             return
         self._vault.remove_node(node_id)
         target_id = parent.id if parent else self._vault.root.id
+        self.invalidate_cache()
         self.tree_mutated.emit()
         self.node_navigate.emit(target_id)
 
