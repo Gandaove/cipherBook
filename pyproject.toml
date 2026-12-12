@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cipherbook"
+version = "2.0.0"
+description = "Modern AES-256-GCM recursive password and encrypted file vault"
+readme = "README_zh.md"
+requires-python = ">=3.13"
+dependencies = [
+    "PySide6>=6.8.0",
+    "PySide6-Fluent-Widgets>=1.7.0",
+    "cryptography>=44.0.0",
+    "argon2-cffi>=23.1.0",
+    "msgpack>=1.1.0",
+    "zstandard>=0.23.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pyinstaller>=6.11.0",
+    "ruff>=0.8.0",
+]
+
+[project.gui-scripts]
+cipherbook = "cipherbook.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+cipherbook = ["ui/resources/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
