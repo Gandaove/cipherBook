@@ -13,6 +13,7 @@ from PySide6.QtGui import (
     QDragMoveEvent,
     QDropEvent,
     QFont,
+    QFontMetrics,
     QIcon,
     QPainter,
     QPainterPath,
@@ -86,13 +87,14 @@ def _cached_tree_icon(icon: FluentIcon) -> QIcon:
 
 @dataclass(slots=True)
 class _DropPlan:
-    mode: str  # "into" | "outdent" | "reorder" | "external"
+    mode: str  # "into" | "outdent" | "reorder"
     target_parent_id: str
     insert_index: int
     highlight_rect: QRect | None
-    line_y: int | None
+    block_rect: QRect | None
     line_left_x: int
     preview_text: str
+    dragged_name: str = ""
 
 
 def icon_for_node(node: VaultNode) -> QIcon:
@@ -146,7 +148,6 @@ class _VaultTreeItemDelegate(TreeItemDelegate):
 class _RecursiveTreeWidget(TreeWidget):
     """TreeWidget with enlarged branch chevrons and deferred drop updates synced with Vault."""
 
-    external_paths_dropped = Signal(str, list)
     internal_node_dropped = Signal(str, str, int)
     drop_preview_changed = Signal(str)
 
@@ -324,6 +325,8 @@ class _RecursiveTreeWidget(TreeWidget):
     def compute_drop_plan(
         self, pos: QPoint, dragged_item: QTreeWidgetItem | None, *, is_external: bool = False
     ) -> _DropPlan | None:
+        if is_external:
+            return None
         root_item = self.topLevelItem(0)
         if root_item is None:
             return None
@@ -332,25 +335,6 @@ class _RecursiveTreeWidget(TreeWidget):
         hover_id = str(hover_item.data(0, NODE_ID_ROLE) or "") if hover_item is not None else ""
         prev_plan = self._drop_plan
         same_hover = bool(hover_item is not None and hover_id == self._last_hover_id)
-
-        if is_external:
-            target_item = hover_item or root_item
-            while target_item is not None and not bool(target_item.data(0, NODE_IS_GROUP_ROLE)):
-                target_item = target_item.parent()
-            if target_item is None:
-                target_item = root_item
-            target_id = str(target_item.data(0, NODE_ID_ROLE) or "")
-            if not target_id:
-                return None
-            return _DropPlan(
-                mode="external",
-                target_parent_id=target_id,
-                insert_index=-1,
-                highlight_rect=self.visualItemRect(target_item),
-                line_y=None,
-                line_left_x=0,
-                preview_text=t("tree.drop_external", target=self._clean_item_name(target_item)),
-            )
 
         if dragged_item is None or dragged_item.parent() is None:
             return None
@@ -361,6 +345,17 @@ class _RecursiveTreeWidget(TreeWidget):
             return None
 
         indent = max(1, self.indentation())
+        dragged_name = self._clean_item_name(dragged_item)
+        vp_w = max(80, self.viewport().width())
+        vp_h = max(40, self.viewport().height())
+        block_h = 26
+
+        def _make_block_rect(left_x: int, anchor_y: int, *, top_aligned: bool = False) -> QRect:
+            x1 = max(6, min(left_x, vp_w - 48))
+            w = max(40, vp_w - x1 - 8)
+            raw_y = anchor_y if top_aligned else (anchor_y - block_h // 2)
+            by = max(2, min(raw_y, vp_h - block_h - 2))
+            return QRect(x1, by, w, block_h)
 
         # 拖到列表底部空白处时，支持直落根目录末尾
         if hover_item is None:
@@ -369,17 +364,18 @@ class _RecursiveTreeWidget(TreeWidget):
                 return None
             last_idx = max(0, root_item.childCount() - 1)
             last_child = root_item.child(last_idx) if root_item.childCount() else root_item
-            line_y = self.visualItemRect(last_child).bottom() if last_child else self.viewport().height() - 6
+            anchor_y = self.visualItemRect(last_child).bottom() if last_child else vp_h - block_h
             mode = "reorder" if dragged_parent is root_item else "outdent"
             preview_key = "tree.drop_reorder" if mode == "reorder" else "tree.drop_outdent"
             return _DropPlan(
                 mode=mode,
                 target_parent_id=root_id,
                 insert_index=-1,
-                highlight_rect=None,
-                line_y=line_y,
+                highlight_rect=self.visualItemRect(root_item),
+                block_rect=_make_block_rect(indent, anchor_y),
                 line_left_x=indent,
                 preview_text=t(preview_key, target=self._clean_item_name(root_item)),
+                dragged_name=dragged_name,
             )
 
         rect = self.visualItemRect(hover_item)
@@ -424,14 +420,16 @@ class _RecursiveTreeWidget(TreeWidget):
                 ):
                     target_id = str(target_parent_item.data(0, NODE_ID_ROLE) or "")
                     insert_idx = target_parent_item.indexOfChild(branch_child) + 1
+                    left_x = (desired_parent_level + 1) * indent
                     return _DropPlan(
                         mode="outdent",
                         target_parent_id=target_id,
                         insert_index=insert_idx,
-                        highlight_rect=None,
-                        line_y=rect.bottom(),
-                        line_left_x=(desired_parent_level + 1) * indent,
+                        highlight_rect=self.visualItemRect(target_parent_item),
+                        block_rect=_make_block_rect(left_x, rect.bottom()),
+                        line_left_x=left_x,
                         preview_text=t("tree.drop_outdent", target=self._clean_item_name(target_parent_item)),
+                        dragged_name=dragged_name,
                     )
 
         if hover_item is dragged_item or self._is_descendant_or_self(hover_item, dragged_item):
@@ -474,16 +472,18 @@ class _RecursiveTreeWidget(TreeWidget):
                 and insert_idx in (dragged_parent.indexOfChild(dragged_item), dragged_parent.indexOfChild(dragged_item) + 1)
             )
             if not is_noop_adjacent:
-                line_y = rect.top() if place_before else rect.bottom()
+                y_anchor = rect.top() if place_before else rect.bottom()
                 parent_id = str(hover_parent.data(0, NODE_ID_ROLE) or "")
+                left_x = max(indent, hover_level * indent)
                 return _DropPlan(
                     mode="reorder",
                     target_parent_id=parent_id,
                     insert_index=insert_idx,
-                    highlight_rect=None,
-                    line_y=line_y,
-                    line_left_x=max(indent, hover_level * indent),
+                    highlight_rect=self.visualItemRect(hover_parent),
+                    block_rect=_make_block_rect(left_x, y_anchor),
+                    line_left_x=left_x,
                     preview_text=t("tree.drop_reorder", target=self._clean_item_name(hover_parent)),
+                    dragged_name=dragged_name,
                 )
             if not hover_is_group:
                 return None
@@ -494,49 +494,51 @@ class _RecursiveTreeWidget(TreeWidget):
         target_id = str(target_group_item.data(0, NODE_ID_ROLE) or "")
         if not target_id or target_id == dragged_id:
             return None
+        target_rect = self.visualItemRect(target_group_item)
+        target_level = self._item_level(target_group_item)
+        into_left_x = (target_level + 1) * indent
         return _DropPlan(
             mode="into",
             target_parent_id=target_id,
             insert_index=-1,
-            highlight_rect=self.visualItemRect(target_group_item),
-            line_y=None,
-            line_left_x=0,
+            highlight_rect=target_rect,
+            block_rect=_make_block_rect(into_left_x, target_rect.bottom() - 4, top_aligned=True),
+            line_left_x=into_left_x,
             preview_text=t("tree.drop_into", target=self._clean_item_name(target_group_item)),
+            dragged_name=dragged_name,
         )
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        is_ext = event.mimeData().hasUrls()
-        if is_ext or event.source() is self:
-            pos = event.position().toPoint()
-            dragged = None if is_ext else self._current_dragged_item()
-            hover_item = self.itemAt(pos)
-            self._drop_plan = self.compute_drop_plan(pos, dragged, is_external=is_ext)
-            self._last_hover_id = str(hover_item.data(0, NODE_ID_ROLE) or "") if hover_item is not None else ""
-            self.drop_preview_changed.emit(self._drop_plan.preview_text if self._drop_plan else "")
-            self.viewport().update()
-            event.acceptProposedAction()
+        if event.source() is not self:
+            event.ignore()
             return
-        super().dragEnterEvent(event)
+        pos = event.position().toPoint()
+        dragged = self._current_dragged_item()
+        hover_item = self.itemAt(pos)
+        self._drop_plan = self.compute_drop_plan(pos, dragged, is_external=False)
+        self._last_hover_id = str(hover_item.data(0, NODE_ID_ROLE) or "") if hover_item is not None else ""
+        self.drop_preview_changed.emit(self._drop_plan.preview_text if self._drop_plan else "")
+        self.viewport().update()
+        event.acceptProposedAction()
 
     def dragMoveEvent(self, event: QDragMoveEvent) -> None:
-        is_ext = event.mimeData().hasUrls()
-        if is_ext or event.source() is self:
-            pos = event.position().toPoint()
-            dragged = None if is_ext else self._current_dragged_item()
-            hover_item = self.itemAt(pos)
-            prev_plan = self._drop_plan
-            plan = self.compute_drop_plan(pos, dragged, is_external=is_ext)
-            self._drop_plan = plan
-            self._last_hover_id = str(hover_item.data(0, NODE_ID_ROLE) or "") if hover_item is not None else ""
-            if plan != prev_plan:
-                self.drop_preview_changed.emit(plan.preview_text if plan else "")
-                self.viewport().update()
-            if plan is not None or is_ext:
-                event.acceptProposedAction()
-            else:
-                event.ignore()
+        if event.source() is not self:
+            event.ignore()
             return
-        super().dragMoveEvent(event)
+        pos = event.position().toPoint()
+        dragged = self._current_dragged_item()
+        hover_item = self.itemAt(pos)
+        prev_plan = self._drop_plan
+        plan = self.compute_drop_plan(pos, dragged, is_external=False)
+        self._drop_plan = plan
+        self._last_hover_id = str(hover_item.data(0, NODE_ID_ROLE) or "") if hover_item is not None else ""
+        if plan != prev_plan:
+            self.drop_preview_changed.emit(plan.preview_text if plan else "")
+            self.viewport().update()
+        if plan is not None:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
     def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
         self._clear_drop_plan()
@@ -547,60 +549,95 @@ class _RecursiveTreeWidget(TreeWidget):
         plan = self._drop_plan
         if plan is None:
             return
+        dark = isDarkTheme()
         painter = QPainter(self.viewport())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        accent = QColor("#3B82F6" if isDarkTheme() else "#0F6CBD")
+        accent = QColor("#3B82F6" if dark else "#0F6CBD")
 
-        if plan.highlight_rect is not None and plan.line_y is None:
-            fill = QColor(accent)
-            fill.setAlpha(36 if isDarkTheme() else 26)
-            painter.setBrush(fill)
-            painter.setPen(QPen(accent, 1.5))
+        # 1. Subtle parent directory frame so ownership is immediately visible
+        if plan.highlight_rect is not None and plan.highlight_rect.isValid():
+            parent_fill = QColor(accent)
+            if plan.mode == "into":
+                parent_fill.setAlpha(34 if dark else 24)
+                parent_pen = QPen(accent, 1.5)
+            else:
+                parent_fill.setAlpha(18 if dark else 12)
+                parent_pen = QPen(QColor(accent.red(), accent.green(), accent.blue(), 140), 1.0)
+            painter.setBrush(parent_fill)
+            painter.setPen(parent_pen)
             painter.drawRoundedRect(plan.highlight_rect.adjusted(2, 1, -2, -1), 6, 6)
 
-        if plan.line_y is not None:
-            y = max(2, min(plan.line_y, self.viewport().height() - 3))
-            x1 = max(6, min(plan.line_left_x, self.viewport().width() - 24))
-            x2 = max(x1 + 12, self.viewport().width() - 8)
-            painter.setPen(QPen(accent, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            painter.drawLine(x1, y, x2, y)
+        # 2. Indented virtual placeholder block showing exact destination & nesting level
+        if plan.block_rect is not None and plan.block_rect.isValid():
+            b_rect = plan.block_rect
+            indent = max(8, self.indentation())
+            if (
+                plan.highlight_rect is not None
+                and plan.highlight_rect.isValid()
+                and b_rect.top() >= plan.highlight_rect.bottom() - 8
+            ):
+                guide_x = max(8, b_rect.left() - indent // 2)
+                guide_pen = QPen(
+                    QColor(accent.red(), accent.green(), accent.blue(), 170),
+                    1.5,
+                    Qt.PenStyle.DotLine,
+                )
+                painter.setPen(guide_pen)
+                painter.drawLine(guide_x, plan.highlight_rect.bottom(), guide_x, b_rect.center().y())
+                painter.drawLine(guide_x, b_rect.center().y(), b_rect.left(), b_rect.center().y())
+
+            block_fill = QColor(30, 58, 108, 220) if dark else QColor(224, 240, 255, 232)
+            painter.setBrush(block_fill)
+            painter.setPen(QPen(accent, 1.5, Qt.PenStyle.DashLine))
+            painter.drawRoundedRect(b_rect, 6, 6)
+
+            # Left accent bar to reinforce indentation column
+            bar_rect = QRect(b_rect.left() + 4, b_rect.top() + 5, 3, max(8, b_rect.height() - 10))
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(accent)
-            painter.drawEllipse(QPoint(x1, y), 4, 4)
+            painter.drawRoundedRect(bar_rect, 1.5, 1.5)
+
+            label_font = QFont(self.font())
+            label_font.setFamilies(UI_FONT_FAMILIES)
+            label_font.setPixelSize(13)
+            label_font.setWeight(QFont.Weight.Medium)
+            painter.setFont(label_font)
+            text_rect = b_rect.adjusted(13, 0, -8, 0)
+            metrics = QFontMetrics(label_font)
+            raw_label = f"↳ {plan.dragged_name}" if plan.dragged_name else "↳ ..."
+            elided = metrics.elidedText(raw_label, Qt.TextElideMode.ElideRight, max(20, text_rect.width()))
+            painter.setPen(QColor("#EFF6FF" if dark else "#0C4A6E"))
+            painter.drawText(
+                text_rect,
+                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                elided,
+            )
 
         painter.end()
 
     def dropEvent(self, event: QDropEvent) -> None:
+        if event.source() is not self:
+            self._clear_drop_plan()
+            event.ignore()
+            return
+
         pos = event.position().toPoint()
-        is_ext = event.mimeData().hasUrls()
-        dragged = None if is_ext else self._current_dragged_item()
-        plan = self.compute_drop_plan(pos, dragged, is_external=is_ext)
+        dragged = self._current_dragged_item()
+        plan = self.compute_drop_plan(pos, dragged, is_external=False)
         self._clear_drop_plan()
 
-        if is_ext:
-            target_id = plan.target_parent_id if plan else self._target_group_id_at(pos)
-            paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
-            if paths and target_id:
-                event.acceptProposedAction()
-                # 延后至 dropEvent 返回后重建树，避免 Qt 拖拽收尾逻辑干扰视图更新
-                QTimer.singleShot(0, lambda tid=target_id, ps=paths: self.external_paths_dropped.emit(tid, ps))
-            return
-
-        if event.source() is self:
-            if dragged is not None and plan is not None:
-                dragged_id = str(dragged.data(0, NODE_ID_ROLE) or "")
-                if dragged_id and dragged_id != plan.target_parent_id:
-                    QTimer.singleShot(
-                        0,
-                        lambda did=dragged_id, tid=plan.target_parent_id, idx=plan.insert_index: (
-                            self.internal_node_dropped.emit(did, tid, idx)
-                        ),
-                    )
-            # 设为 CopyAction 阻止 Qt 在 startDrag 结束后自动删除源行，交由 Vault 原子重绘
-            event.setDropAction(Qt.DropAction.CopyAction)
-            event.accept()
-            return
-
-        super().dropEvent(event)
+        if dragged is not None and plan is not None:
+            dragged_id = str(dragged.data(0, NODE_ID_ROLE) or "")
+            if dragged_id and dragged_id != plan.target_parent_id:
+                QTimer.singleShot(
+                    0,
+                    lambda did=dragged_id, tid=plan.target_parent_id, idx=plan.insert_index: (
+                        self.internal_node_dropped.emit(did, tid, idx)
+                    ),
+                )
+        # 设为 CopyAction 阻止 Qt 在 startDrag 结束后自动删除源行，交由 Vault 原子重绘
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
 
 
 class VaultTreePanel(QWidget):
@@ -657,7 +694,6 @@ class VaultTreePanel(QWidget):
         self.addBtn.clicked.connect(self._show_add_menu)
         self.tree.currentItemChanged.connect(self._on_current_item_changed)
         self.tree.customContextMenuRequested.connect(self._on_context_menu)
-        self.tree.external_paths_dropped.connect(self._on_external_paths_dropped)
         self.tree.internal_node_dropped.connect(self._on_internal_node_dropped)
         self.tree.drop_preview_changed.connect(self._on_drop_preview_changed)
 
@@ -775,6 +811,68 @@ class VaultTreePanel(QWidget):
                 anc.setExpanded(True)
                 anc = anc.parent()
             self.tree.setCurrentItem(item)
+
+    def refresh_icons(self) -> None:
+        """Update item icons in-place after a theme switch without rebuilding the tree."""
+        if self._vault is None or not self._item_map:
+            return
+        self.tree.setUpdatesEnabled(False)
+        try:
+            for node_id, item in self._item_map.items():
+                if item.treeWidget() is not self.tree:
+                    continue
+                try:
+                    node = self._vault.find_by_id(node_id)
+                except Exception:
+                    continue
+                item.setIcon(0, icon_for_node(node))
+            self.tree.viewport().update()
+        finally:
+            self.tree.setUpdatesEnabled(True)
+
+    def reorder_child_item(self, parent_id: str, node_id: str, new_index: int) -> bool:
+        """Move a child QTreeWidgetItem under parent_id in O(1) without rebuilding the tree."""
+        parent_item = self._find_item(parent_id)
+        child_item = self._find_item(node_id)
+        if parent_item is None or child_item is None or child_item.parent() is not parent_item:
+            return False
+        old_idx = parent_item.indexOfChild(child_item)
+        if old_idx < 0:
+            return False
+        target = max(0, min(new_index, parent_item.childCount() - 1))
+        if old_idx == target:
+            return True
+
+        expanded_states: dict[int, bool] = {}
+
+        def _capture_expanded(it: QTreeWidgetItem) -> None:
+            expanded_states[id(it)] = it.isExpanded()
+            for i in range(it.childCount()):
+                _capture_expanded(it.child(i))
+
+        def _restore_expanded(it: QTreeWidgetItem) -> None:
+            it.setExpanded(expanded_states.get(id(it), False))
+            for i in range(it.childCount()):
+                _restore_expanded(it.child(i))
+
+        _capture_expanded(child_item)
+        cur_item = self.tree.currentItem()
+        self._suppress_select = True
+        self.tree.setUpdatesEnabled(False)
+        try:
+            taken = parent_item.takeChild(old_idx)
+            if taken is None:
+                return False
+            parent_item.insertChild(target, taken)
+            _restore_expanded(taken)
+            if cur_item is not None and cur_item.treeWidget() is self.tree:
+                self.tree.setCurrentItem(cur_item)
+            self.tree.updateGeometries()
+            self.tree.viewport().update()
+        finally:
+            self.tree.setUpdatesEnabled(True)
+            self._suppress_select = False
+        return True
 
     def _find_item(self, node_id: str) -> QTreeWidgetItem | None:
         item = self._item_map.get(node_id)
@@ -1050,34 +1148,6 @@ class VaultTreePanel(QWidget):
         self.refresh(select_node_id=fallback_id)
         self.tree_mutated.emit()
         self.node_selected.emit(fallback_id)
-
-    def _on_external_paths_dropped(self, target_id: str, raw_paths: list[str]) -> None:
-        if self._vault is None:
-            return
-        group = self._resolve_target_group(target_id)
-        if group is None:
-            return
-
-        imported = 0
-        last_id = group.id
-        for raw in raw_paths:
-            path = Path(raw)
-            if path.is_dir():
-                node = import_directory_node(path)
-                self._vault.add_child(group.id, node)
-                last_id = node.id
-                imported += 1
-            elif path.is_file():
-                node = import_file_node(path)
-                self._vault.add_child(group.id, node)
-                last_id = node.id
-                imported += 1
-
-        if imported:
-            self.refresh(select_node_id=last_id, force_expand_ids={group.id})
-            self.tree_mutated.emit()
-            self.node_selected.emit(last_id)
-            self.status_message.emit(t("tree.dropped_msg", count=imported, name=group.name))
 
     def _position_drop_banner(self) -> None:
         self.dropPreviewBanner.setGeometry(10, 8, max(80, self.width() - 20), 32)

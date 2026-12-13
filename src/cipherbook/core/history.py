@@ -151,13 +151,14 @@ class FieldDeleteAction:
 
 @dataclass(slots=True)
 class FieldReorderAction:
-    """Vertical reordering of a FIELD node within its parent group."""
+    """Vertical reordering of a child node within its parent group."""
 
     node_id: str
     parent_id: str
     _field_name: str
     old_typed_index: int
     new_typed_index: int
+    typed_only: bool = True
 
     @property
     def label_key(self) -> str:
@@ -168,11 +169,17 @@ class FieldReorderAction:
         return self._field_name
 
     def undo(self, vault: Vault) -> str:
-        vault.reorder_typed_child(self.parent_id, self.node_id, self.old_typed_index)
+        if self.typed_only:
+            vault.reorder_typed_child(self.parent_id, self.node_id, self.old_typed_index)
+        else:
+            vault.reorder_child(self.parent_id, self.node_id, self.old_typed_index)
         return self.parent_id
 
     def redo(self, vault: Vault) -> str:
-        vault.reorder_typed_child(self.parent_id, self.node_id, self.new_typed_index)
+        if self.typed_only:
+            vault.reorder_typed_child(self.parent_id, self.node_id, self.new_typed_index)
+        else:
+            vault.reorder_child(self.parent_id, self.node_id, self.new_typed_index)
         return self.parent_id
 
     def scrub(self) -> None:

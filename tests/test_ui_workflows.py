@@ -10,9 +10,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
-from PySide6.QtGui import QDrag, QDragMoveEvent, QDropEvent, QFont, QMouseEvent
+from PySide6.QtGui import QColor, QDrag, QDragEnterEvent, QDragMoveEvent, QDropEvent, QFont, QMouseEvent, QPalette
 from PySide6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
@@ -26,6 +27,7 @@ from qfluentwidgets import (
     StrongBodyLabel,
     ToggleToolButton,
     ToolButton,
+    isDarkTheme,
 )
 
 from cipherbook.core.container import open_vault_file, render_recovery_card_text
@@ -33,6 +35,7 @@ from cipherbook.core.crypto import AuthMode, Credentials, KdfParams, generate_ke
 from cipherbook.core.i18n import get_language, set_language
 from cipherbook.core.models import FieldKind, NodeType, VaultNode, create_template_group
 from cipherbook.services.clipboard import SecureClipboard
+from cipherbook.services.os_drop_target import DropTargetResult
 from cipherbook.services.settings import SettingsManager
 from cipherbook.ui.detail_panel import FIELD_REORDER_MIME, _DraggableFieldCard, _FieldDragHandle
 from cipherbook.ui.dialogs.help_dialog import HelpDialog
@@ -41,7 +44,7 @@ from cipherbook.ui.dialogs.password_gen_dialog import PasswordGeneratorDialog
 from cipherbook.ui.dialogs.recovery_dialog import RecoveryKeyDisplayDialog, RecoveryUnlockDialog
 from cipherbook.ui.dialogs.security_dialog import SecuritySettingsDialog
 from cipherbook.ui.main_window import MainWindow
-from cipherbook.ui.theme import apply_app_theme, configure_app_font
+from cipherbook.ui.theme import apply_app_theme, build_surface_qss, configure_app_font
 from cipherbook.ui.widgets import ClickableCaptionLabel, ClickableLabel, TogglePasswordLineEdit
 
 # 1x1 transparent PNG bytes for testing in-memory image preview
@@ -438,13 +441,33 @@ def test_field_edit_and_tree_mutations_and_drag_drop(
     ws.treePanel._on_internal_node_dropped(g2.id, g1.id)
     assert vault.find_parent(g1.id).id == g2.id
 
-    # External OS folder drop
+    # Left tree must REJECT external OS file/folder drops; right detail panel ACCEPTS them into active group
     drop_dir = tmp_path / "drop_folder"
     (drop_dir / "nested").mkdir(parents=True)
     (drop_dir / "nested" / "cert.txt").write_text("CERTDATA", encoding="utf-8")
-    ws.treePanel._on_external_paths_dropped(g2.id, [str(drop_dir)])
+
+    ext_mime = QMimeData()
+    ext_mime.setUrls([QUrl.fromLocalFile(str(drop_dir))])
+
+    tree_enter = QDragEnterEvent(
+        QPoint(10, 10), Qt.DropAction.CopyAction, ext_mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+    )
+    ws.treePanel.tree.dragEnterEvent(tree_enter)
+    assert tree_enter.isAccepted() is False
+
+    ws._navigate_to_node(g2.id)
+    detail_enter = QDragEnterEvent(
+        QPoint(20, 20), Qt.DropAction.CopyAction, ext_mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+    )
+    ws.detailPanel.dragEnterEvent(detail_enter)
+    assert detail_enter.isAccepted() is True
+    assert ws.detailPanel.externalDropBanner.isHidden() is False
+    ws.detailPanel.import_external_paths([str(drop_dir)])
+    ws.detailPanel._hide_external_drop_banner()
+
     imported = next(c for c in g2.children if c.name == "drop_folder")
     assert imported.children[0].children[0].data == b"CERTDATA"
+    assert ws.treePanel._find_item(imported.id) is not None
 
     # Delete node with mocked confirmation (root deletion must remain blocked)
     monkeypatch.setattr(MessageBox, "exec", lambda self: 1)
@@ -748,7 +771,7 @@ def test_tree_drag_drop_immediate_refresh_arrows_and_font(
     QApplication.sendEvent(tree.viewport(), press)
     assert target_item.isExpanded() is True
 
-    # 3. External folder drop via real QDropEvent updates tree & detail immediately
+    # 3. External folder drop is blocked on left tree, accepted on right detail panel and refreshes both
     drop_folder = tmp_path / "DraggedFolder"
     (drop_folder / "sub").mkdir(parents=True)
     (drop_folder / "sub" / "hello.txt").write_text("hi", encoding="utf-8")
@@ -765,11 +788,25 @@ def test_tree_drag_drop_immediate_refresh_arrows_and_font(
     )
     tree.dropEvent(drop_ev)
     qapp.processEvents()
+    assert drop_ev.isAccepted() is False
+    assert all(c.name != "DraggedFolder" for c in target_grp.children)
+
+    ws._navigate_to_node(target_grp.id)
+    detail_drop_ev = QDropEvent(
+        QPointF(24, 24),
+        Qt.DropAction.CopyAction,
+        mime,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    ws.detailPanel.dropEvent(detail_drop_ev)
+    qapp.processEvents()
+    assert detail_drop_ev.isAccepted() is True
 
     imported = next((c for c in target_grp.children if c.name == "DraggedFolder"), None)
     assert imported is not None
     assert ws.treePanel._find_item(imported.id) is not None
-    assert ws.detailPanel.current_node_id == imported.id
+    assert ws.detailPanel.current_node_id == target_grp.id
 
     # 4. Internal node drag-drop via real QDropEvent updates immediately without disappearing
     movable = VaultNode.make_group("待移动目录")
@@ -933,6 +970,7 @@ def test_tree_outdent_horizontal_drag_preview_and_vertical_reorder(
 
     ws.treePanel.refresh()
     ws.treePanel.tree.expandAll()
+    window.show()
     qapp.processEvents()
 
     tree = ws.treePanel.tree
@@ -976,6 +1014,12 @@ def test_tree_outdent_horizontal_drag_preview_and_vertical_reorder(
     )
     assert ws.treePanel.dropPreviewBanner.isVisibleTo(ws.treePanel)
     assert "AncL1" in ws.treePanel.dropPreviewBanner.text()
+    assert tree._drop_plan is not None
+    assert tree._drop_plan.mode == "outdent"
+    assert tree._drop_plan.block_rect is not None and tree._drop_plan.block_rect.height() >= 20
+    assert tree._drop_plan.dragged_name == "DeepChild"
+    outdent_l1_left = tree._drop_plan.block_rect.left()
+    tree.viewport().grab()
     # Floating overlay banner must not shift the tree viewport geometry
     assert tree.geometry() == tree_geom_before
 
@@ -992,6 +1036,9 @@ def test_tree_outdent_horizontal_drag_preview_and_vertical_reorder(
         )
     )
     assert vault.root.name in ws.treePanel.dropPreviewBanner.text()
+    assert tree._drop_plan is not None and tree._drop_plan.block_rect is not None
+    assert tree._drop_plan.block_rect.left() <= outdent_l1_left
+    tree.viewport().grab()
 
     # Release at outdent_pt (level 1 -> AncL1): deep_grp reparents immediately into AncL1
     tree.dropEvent(
@@ -1147,20 +1194,70 @@ def test_detail_panel_field_vertical_drag_reorder(
 
     field_list = ws.detailPanel._field_list_widget
     assert field_list is not None
-    assert len(field_list._cards) == 3
+    assert len(field_list._cards) == 4  # f1, f2, f3, and subgroup sub are all unified draggable cards
     handles = field_list.findChildren(_FieldDragHandle)
-    assert len(handles) == 3
+    assert len(handles) == 4
     assert "}}" not in field_list.styleSheet()
     assert all("}}" not in h.styleSheet() for h in handles)
     assert all(isinstance(c, _DraggableFieldCard) for c in field_list._cards)
 
-    # Live interactive sliding drag started from the middle value label of card 0 ("Alpha")
-    card0, card1, card2 = field_list._cards
+    # Field content label uses larger 16px font, is mouse-selectable, and does NOT initiate card drag
+    card0, _card1, _card2, card_sub = field_list._cards
     val_lbl0 = card0.findChildren(BodyLabel)[0]
-    press_pos = QPointF(val_lbl0.rect().center())
-    press_global = QPointF(val_lbl0.mapToGlobal(press_pos.toPoint()))
+    assert val_lbl0.font().pixelSize() == 16
+    assert bool(val_lbl0.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse)
+    assert val_lbl0.cursor().shape() == Qt.CursorShape.IBeamCursor
+
+    val_p0 = QPointF(val_lbl0.rect().center())
+    val_g0 = QPointF(val_lbl0.mapToGlobal(val_p0.toPoint()))
+    val_p1 = QPointF(val_p0.x(), val_p0.y() + 36)
+    val_g1 = QPointF(val_lbl0.mapToGlobal(val_p1.toPoint()))
     QApplication.sendEvent(
         val_lbl0,
+        QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress,
+            val_p0,
+            val_g0,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+    QApplication.sendEvent(
+        val_lbl0,
+        QMouseEvent(
+            QMouseEvent.Type.MouseMove,
+            val_p1,
+            val_g1,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+    assert field_list._dragging_card is None
+    QApplication.sendEvent(
+        val_lbl0,
+        QMouseEvent(
+            QMouseEvent.Type.MouseButtonRelease,
+            val_p1,
+            val_g1,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+
+    # Subgroup card also has FieldDragZone & FieldActionsZone
+    assert card_sub.findChild(QWidget, "FieldDragZone") is not None
+    assert card_sub.findChild(QWidget, "FieldActionsZone") is not None
+
+    # Live interactive sliding drag started from empty space in FieldDragZone moves Alpha past Sub
+    drag_zone0 = card0.findChild(QWidget, "FieldDragZone")
+    assert drag_zone0 is not None
+    press_pos = QPointF(drag_zone0.width() - 10, drag_zone0.rect().center().y())
+    press_global = QPointF(drag_zone0.mapToGlobal(press_pos.toPoint()))
+    QApplication.sendEvent(
+        drag_zone0,
         QMouseEvent(
             QMouseEvent.Type.MouseButtonPress,
             press_pos,
@@ -1170,11 +1267,11 @@ def test_detail_panel_field_vertical_drag_reorder(
             Qt.KeyboardModifier.NoModifier,
         ),
     )
-    drag_dy = card2.geometry().bottom() - card0.geometry().center().y()
+    drag_dy = card_sub.geometry().bottom() - card0.geometry().center().y()
     move_pos = QPointF(press_pos.x(), press_pos.y() + drag_dy)
-    move_global = QPointF(val_lbl0.mapToGlobal(move_pos.toPoint()))
+    move_global = QPointF(drag_zone0.mapToGlobal(move_pos.toPoint()))
     QApplication.sendEvent(
-        val_lbl0,
+        drag_zone0,
         QMouseEvent(
             QMouseEvent.Type.MouseMove,
             move_pos,
@@ -1187,12 +1284,12 @@ def test_detail_panel_field_vertical_drag_reorder(
 
     # Sibling cards animate live into their shifted slots while still holding mouse button
     assert field_list._dragging_card is card0
-    assert field_list._target_index == 2
+    assert field_list._target_index == 3
     assert field_list._placeholder_rect is not None
     assert len(field_list._animations) >= 1
 
     QApplication.sendEvent(
-        val_lbl0,
+        drag_zone0,
         QMouseEvent(
             QMouseEvent.Type.MouseButtonRelease,
             move_pos,
@@ -1204,14 +1301,25 @@ def test_detail_panel_field_vertical_drag_reorder(
     )
     qapp.processEvents()
 
-    assert [c.name for c in grp.children if c.node_type == NodeType.FIELD] == ["Beta", "Gamma", "Alpha"]
-    # Subgroup stays in place
-    assert grp.children[-1].id == sub.id
+    assert [c.name for c in grp.children] == ["Beta", "Gamma", "Sub", "Alpha"]
     assert window._session.dirty is True
-    # Left tree immediately reflects reordered fields
+    # Left tree immediately reflects reordered mixed items
     grp_item = ws.treePanel._find_item(grp.id)
     assert grp_item is not None
-    assert [grp_item.child(i).data(0, Qt.ItemDataRole.UserRole) for i in range(3)] == [f2.id, f3.id, f1.id]
+    assert [grp_item.child(i).data(0, Qt.ItemDataRole.UserRole) for i in range(4)] == [
+        f2.id,
+        f3.id,
+        sub.id,
+        f1.id,
+    ]
+
+    # Undo & redo support mixed-item reorder cleanly
+    ws.undoBtn.click()
+    qapp.processEvents()
+    assert [c.name for c in grp.children] == ["Alpha", "Beta", "Gamma", "Sub"]
+    ws.redoBtn.click()
+    qapp.processEvents()
+    assert [c.name for c in grp.children] == ["Beta", "Gamma", "Sub", "Alpha"]
 
     # Ordinary click on a field title label still navigates to the field detail page
     rebuilt_list = ws.detailPanel._field_list_widget
@@ -1246,7 +1354,7 @@ def test_detail_panel_field_vertical_drag_reorder(
     vault.add_child(grp.id, f4)
     ws.detailPanel.show_node(grp.id)
     assert ws.detailPanel._field_list_widget is not rebuilt_list
-    assert len(ws.detailPanel._field_list_widget._cards) == 4
+    assert len(ws.detailPanel._field_list_widget._cards) == 5
 
     # QStackedWidget keeps cached group pages permanently parented (zero top-level window flash)
     for _fp, page, _fl in ws.detailPanel._group_pages.values():
@@ -1320,8 +1428,8 @@ def test_detail_panel_field_vertical_drag_reorder(
     assert ws.detailPanel.current_node_id == grp.id
     assert ws.detailPanel.pageStack.currentWidget() is not ws.detailPanel._transientScroll
     assert ws.detailPanel._field_list_widget is not None
-    assert len(ws.detailPanel._field_list_widget._cards) == 3
-    assert [c.name for c in grp.children if c.node_type == NodeType.FIELD] == ["Beta", "Gamma", "Alpha"]
+    assert len(ws.detailPanel._field_list_widget._cards) == 4
+    assert [c.name for c in grp.children] == ["Beta", "Gamma", "Sub", "Alpha"]
 
 
 def test_field_edit_and_delete_undo_redo_and_lock_scrub(
@@ -1439,3 +1547,497 @@ def test_field_edit_and_delete_undo_redo_and_lock_scrub(
     assert ws._history.redo_count == 0
     assert ws.undoBtn.isEnabled() is False
     assert ws.redoBtn.isEnabled() is False
+
+
+def test_attachment_row_replace_file_and_light_secret_badge_visibility(
+    window: MainWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", lambda self: 1)
+    apply_app_theme("light")
+    window._apply_surface_theme(force=True)
+
+    vault_path = tmp_path / "attach_secret.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("AttachSec!1")
+    uv.createConfirmEdit.setText("AttachSec!1")
+    uv.enableRecoveryCheck.setChecked(False)
+    uv._create_vault()
+
+    ws = window.workspaceView
+    vault = window._session.vault
+    grp = VaultNode.make_group("Assets")
+    sec_fld = VaultNode.make_field("MasterToken", "S3cr3t!Value#9", FieldKind.SECRET)
+    orig_file = tmp_path / "token_old.txt"
+    orig_file.write_bytes(b"aaaa")
+    file_node = VaultNode.make_file("CertFile", "token_old.txt", b"aaaa", "text/plain")
+    vault.add_child(vault.root.id, grp)
+    vault.add_child(grp.id, sec_fld)
+    vault.add_child(grp.id, file_node)
+
+    ws.treePanel.refresh(select_node_id=grp.id)
+    ws._navigate_to_node(grp.id)
+    qapp.processEvents()
+
+    # 1. Attachment row card has Replace File button in right-hand FieldActionsZone
+    file_card = next(
+        c
+        for c in ws.detailPanel._field_list_widget._cards
+        if c.property("field_id") == file_node.id
+    )
+    actions_zone = file_card.findChild(QWidget, "FieldActionsZone")
+    assert actions_zone is not None
+    replace_btns = [
+        b for b in actions_zone.findChildren(ToolButton)
+        if b.toolTip() == "替换文件"
+    ]
+    assert len(replace_btns) == 1
+
+    # Same-byte-length replacement with a new name verifies fingerprint & group-stay refresh
+    new_file = tmp_path / "token_new.json"
+    new_file.write_bytes(b"bbbb")
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileName",
+        lambda *args, **kwargs: (str(new_file), "All Files (*)"),
+    )
+    replace_btns[0].click()
+    qapp.processEvents()
+
+    assert file_node.name == "token_new.json"
+    assert file_node.filename == "token_new.json"
+    assert file_node.data == b"bbbb"
+    # Replacing from group view refreshes in place without jumping away
+    assert ws.detailPanel.current_node_id == grp.id
+    refreshed_card = next(
+        c
+        for c in ws.detailPanel._field_list_widget._cards
+        if c.property("field_id") == file_node.id
+    )
+    refreshed_texts = [lbl.text() for lbl in refreshed_card.findChildren(QLabel)]
+    assert any("token_new.json" in txt for txt in refreshed_texts)
+    assert all("application/json" not in txt and "text/plain" not in txt for txt in refreshed_texts)
+
+    # Opening the replaced file detail view shows synced title and hides MIME type
+    ws._navigate_to_node(file_node.id)
+    qapp.processEvents()
+    detail_texts = [lbl.text() for lbl in ws.detailPanel._transientScroll.findChildren(QLabel)]
+    assert "token_new.json" in detail_texts
+    assert all("application/json" not in txt and "类型：" not in txt and "Type:" not in txt for txt in detail_texts)
+
+    # 2. Light-theme password field detail view shows readable normal black text
+    qss = build_surface_qss()
+    assert "color: #111827;" in qss
+    assert "background-color: #F1F5F9;" in qss
+
+    ws._navigate_to_node(sec_fld.id)
+    qapp.processEvents()
+    badge = ws.detailPanel.findChild(QLabel, "MonospaceBadge")
+    assert badge is not None
+    assert badge.testAttribute(Qt.WidgetAttribute.WA_StyledBackground) is True
+    assert badge.palette().color(QPalette.ColorRole.WindowText) == QColor("#111827")
+    assert badge.text() == "••••••••••••"
+
+    eye_btn = badge.parentWidget().findChild(ToggleToolButton)
+    assert eye_btn is not None
+    eye_btn.click()
+    qapp.processEvents()
+    assert badge.text() == "S3cr3t!Value#9"
+    assert badge.palette().color(QPalette.ColorRole.WindowText) == QColor("#111827")
+
+
+def test_inplace_live_drag_reorder_and_fast_theme_switch(
+    window: MainWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", lambda self: 1)
+    apply_app_theme("dark")
+    window._apply_surface_theme(force=True)
+
+    vault_path = tmp_path / "inplace_theme.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("FastDrag!1")
+    uv.createConfirmEdit.setText("FastDrag!1")
+    uv.enableRecoveryCheck.setChecked(False)
+    uv._create_vault()
+
+    ws = window.workspaceView
+    vault = window._session.vault
+    parent_grp = VaultNode.make_group("Projects")
+    vault.add_child(vault.root.id, parent_grp)
+
+    subfolders = [VaultNode.make_group(f"Folder-{i:02d}") for i in range(18)]
+    for sf in subfolders:
+        vault.add_child(parent_grp.id, sf)
+        vault.add_child(sf.id, VaultNode.make_field("Note", f"inside {sf.name}", FieldKind.TEXT))
+
+    # Populate multiple cached group pages before testing live drag and theme switch
+    for sf in subfolders[:5]:
+        ws.detailPanel.show_node(sf.id)
+    ws.treePanel.refresh(select_node_id=parent_grp.id)
+    ws._navigate_to_node(parent_grp.id)
+    window.show()
+    qapp.processEvents()
+
+    fl_before = ws.detailPanel._field_list_widget
+    assert fl_before is not None
+    cards_before = list(fl_before._cards)
+    assert len(cards_before) == 18
+
+    # Move card 0 down to card 4 via live drag
+    start_pos = cards_before[0].mapToGlobal(cards_before[0].rect().center())
+    drop_pos = cards_before[4].mapToGlobal(cards_before[4].rect().center())
+    assert fl_before.begin_live_drag(cards_before[0], start_pos) is True
+    fl_before.update_live_drag(drop_pos)
+    fl_before.finish_live_drag(cancel=False)
+    qapp.processEvents()
+
+    # In-place reorder must preserve the exact widget list & card objects (zero rebuild)
+    assert ws.detailPanel._field_list_widget is fl_before
+    expected_names = [f"Folder-{i:02d}" for i in range(1, 5)] + ["Folder-00"] + [
+        f"Folder-{i:02d}" for i in range(5, 18)
+    ]
+    assert [c.name for c in parent_grp.children] == expected_names
+    assert [card.property("field_id") for card in fl_before._cards] == [
+        c.id for c in parent_grp.children
+    ]
+    assert set(fl_before._cards) == set(cards_before)
+
+    # Left tree panel must also reflect the reordered children in O(1)
+    tree_parent = ws.treePanel._find_item(parent_grp.id)
+    assert tree_parent is not None
+    tree_child_ids = [
+        str(tree_parent.child(i).data(0, Qt.ItemDataRole.UserRole) or "")
+        for i in range(tree_parent.childCount())
+    ]
+    assert tree_child_ids == [c.id for c in parent_grp.children]
+
+    # Cached group fingerprint matches mutated model immediately
+    cached_fp, _, _ = ws.detailPanel._group_pages[parent_grp.id]
+    assert cached_fp == ws.detailPanel._group_fingerprint(parent_grp)
+
+    # Undo/Redo still reverts & reapplies cleanly after in-place drag
+    assert ws.undoBtn.isEnabled() is True
+    ws.undoBtn.click()
+    qapp.processEvents()
+    assert [c.name for c in parent_grp.children] == [f"Folder-{i:02d}" for i in range(18)]
+
+    ws.redoBtn.click()
+    qapp.processEvents()
+    assert [c.name for c in parent_grp.children] == expected_names
+
+    # Toggle theme back and forth: stale offscreen pages cleared, active node preserved
+    assert isDarkTheme() is True
+    window._toggle_theme()
+    qapp.processEvents()
+    assert isDarkTheme() is False
+    assert window._applied_theme_dark is False
+    assert ws.detailPanel.current_node_id == parent_grp.id
+    assert list(ws.detailPanel._group_pages.keys()) == [parent_grp.id]
+
+    window._toggle_theme()
+    qapp.processEvents()
+    assert isDarkTheme() is True
+    assert window._applied_theme_dark is True
+    assert ws.detailPanel.current_node_id == parent_grp.id
+    assert list(ws.detailPanel._group_pages.keys()) == [parent_grp.id]
+
+
+def test_file_drag_out_save_as_overwrite_and_forbidden_targets(
+    window: MainWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", lambda self: 1)
+    vault_path = tmp_path / "drag_out.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("DragOut!1")
+    uv.createConfirmEdit.setText("DragOut!1")
+    uv.enableRecoveryCheck.setChecked(False)
+    uv._create_vault()
+
+    ws = window.workspaceView
+    vault = window._session.vault
+    grp = VaultNode.make_group("Docs")
+    file_node = VaultNode.make_file("DisplayName", "backup.txt", b"NEW_CIPHER_PAYLOAD")
+    vault.add_child(vault.root.id, grp)
+    vault.add_child(grp.id, file_node)
+
+    ws.treePanel.refresh(select_node_id=grp.id)
+    ws._navigate_to_node(grp.id)
+    window.show()
+    qapp.processEvents()
+
+    out_dir = tmp_path / "DesktopDir"
+    out_dir.mkdir()
+    outside_pt = window.frameGeometry().bottomRight() + QPoint(120, 120)
+
+    class _StubResolver:
+        def __init__(self, res: DropTargetResult) -> None:
+            self.res = res
+
+        def resolve_at_cursor(self, *, fresh: bool = False) -> DropTargetResult:
+            return self.res
+
+    # 1. Valid Explorer/Desktop folder -> default filename written directly without prompt
+    ws.detailPanel._drop_target_resolver = _StubResolver(DropTargetResult("directory", path=out_dir))
+    ws.detailPanel.begin_file_drag_out(file_node.id, outside_pt)
+    assert ws.detailPanel.finish_file_drag_out(outside_pt) is True
+    target_path = out_dir / "backup.txt"
+    assert target_path.read_bytes() == b"NEW_CIPHER_PAYLOAD"
+
+    # 2. Collision prompt: Cancel keeps existing file untouched, Yes overwrites it
+    target_path.write_bytes(b"EXISTING_DISK_DATA")
+    monkeypatch.setattr(MessageBox, "exec", lambda self: 0)
+    ws.detailPanel.begin_file_drag_out(file_node.id, outside_pt)
+    assert ws.detailPanel.finish_file_drag_out(outside_pt) is False
+    assert target_path.read_bytes() == b"EXISTING_DISK_DATA"
+
+    monkeypatch.setattr(MessageBox, "exec", lambda self: 1)
+    ws.detailPanel.begin_file_drag_out(file_node.id, outside_pt)
+    assert ws.detailPanel.finish_file_drag_out(outside_pt) is True
+    assert target_path.read_bytes() == b"NEW_CIPHER_PAYLOAD"
+
+    # 3. Directory collision is safely blocked without error
+    dir_collision_dir = tmp_path / "DirCollision"
+    (dir_collision_dir / "backup.txt").mkdir(parents=True)
+    ws.detailPanel._drop_target_resolver = _StubResolver(
+        DropTargetResult("directory", path=dir_collision_dir)
+    )
+    ws.detailPanel.begin_file_drag_out(file_node.id, outside_pt)
+    assert ws.detailPanel.finish_file_drag_out(outside_pt) is False
+    assert (dir_collision_dir / "backup.txt").is_dir()
+
+    # 4. Forbidden targets (Recycle Bin, files, other apps) write nothing
+    forbidden_dir = tmp_path / "ShouldStayEmpty"
+    forbidden_dir.mkdir()
+    ws.detailPanel._drop_target_resolver = _StubResolver(
+        DropTargetResult("forbidden", reason="recycle_bin_or_app")
+    )
+    ws.detailPanel.begin_file_drag_out(file_node.id, outside_pt)
+    assert ws.detailPanel.finish_file_drag_out(outside_pt) is False
+    assert list(forbidden_dir.iterdir()) == []
+
+
+def test_folder_drag_out_merge_overwrite_all_and_drag_snap_restoration(
+    window: MainWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", lambda self: 1)
+    vault_path = tmp_path / "folder_drag_snap.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("FolderDrag!1")
+    uv.createConfirmEdit.setText("FolderDrag!1")
+    uv.enableRecoveryCheck.setChecked(False)
+    uv._create_vault()
+
+    ws = window.workspaceView
+    vault = window._session.vault
+    export_grp = VaultNode.make_group("ExportRoot")
+    sub_grp = VaultNode.make_group("Nested")
+    f_a = VaultNode.make_file("FileA", "a.txt", b"NEW_A")
+    f_b = VaultNode.make_file("FileB", "b.txt", b"NEW_B")
+    f_c = VaultNode.make_file("FileC", "c.txt", b"NEW_C")
+    extra_flds = [VaultNode.make_field(f"Item-{i}", f"v{i}", FieldKind.TEXT) for i in range(4)]
+
+    sub_grp.children.append(f_c)
+    export_grp.children.extend([f_a, f_b, sub_grp])
+    vault.add_child(vault.root.id, export_grp)
+    for fld in extra_flds:
+        vault.add_child(vault.root.id, fld)
+
+    ws.treePanel.refresh(select_node_id=vault.root.id)
+    ws.detailPanel.invalidate_cache()
+    ws.detailPanel.show_node(vault.root.id)
+    window.show()
+    qapp.processEvents()
+
+    fl = ws.detailPanel._field_list_widget
+    assert fl is not None
+    assert len(fl._cards) == 5
+
+    # 1. Verify subgroup card is drag-out exportable
+    grp_card = next(c for c in fl._cards if c.property("field_id") == export_grp.id)
+    assert isinstance(grp_card, _DraggableFieldCard)
+    assert grp_card._exportable_node_id == export_grp.id
+
+    # 2. Verify live-drag layout snap restoration for cancel, same-slot drop, and cross-slot drop
+    def _assert_contiguous_formatted_geometry(field_list) -> None:
+        margins = field_list._list_layout.contentsMargins()
+        spacing = field_list._list_layout.spacing()
+        expected_y = margins.top()
+        for c in field_list._cards:
+            assert c.x() == margins.left()
+            assert c.y() == expected_y
+            expected_y += c.height() + spacing
+
+    _assert_contiguous_formatted_geometry(fl)
+
+    # Displace card 0 slightly without crossing slot 1, then release -> must snap back immediately
+    orig_top_y = fl._cards[0].y()
+    start_pt = fl._cards[0].mapToGlobal(fl._cards[0].rect().center())
+    fl.begin_live_drag(fl._cards[0], start_pt)
+    fl.update_live_drag(start_pt + QPoint(0, 8))
+    assert fl._target_index == 0
+    fl.finish_live_drag(cancel=False)
+    qapp.processEvents()
+    assert fl._cards[0].y() == orig_top_y
+    _assert_contiguous_formatted_geometry(fl)
+
+    # Displace card 0 and cancel mid-drag -> must snap cleanly back
+    fl.begin_live_drag(fl._cards[0], start_pt)
+    fl.update_live_drag(fl._cards[2].mapToGlobal(fl._cards[2].rect().center()))
+    fl.finish_live_drag(cancel=True)
+    qapp.processEvents()
+    _assert_contiguous_formatted_geometry(fl)
+
+    # Drag card 0 to slot 2 and commit -> must snap all cards cleanly to formatted positions
+    fl.begin_live_drag(fl._cards[0], start_pt)
+    fl.update_live_drag(fl._cards[2].mapToGlobal(fl._cards[2].rect().center()))
+    fl.finish_live_drag(cancel=False)
+    qapp.processEvents()
+    _assert_contiguous_formatted_geometry(fl)
+
+    # 3. Folder drag-out onto a fresh directory creates folder hierarchy recursively
+    dest_root = tmp_path / "DesktopFolder"
+    dest_root.mkdir()
+    outside_pt = window.frameGeometry().bottomRight() + QPoint(140, 140)
+
+    class _StubResolver:
+        def __init__(self, res: DropTargetResult) -> None:
+            self.res = res
+
+        def resolve_at_cursor(self, *, fresh: bool = False) -> DropTargetResult:
+            return self.res
+
+    ws.detailPanel._drop_target_resolver = _StubResolver(DropTargetResult("directory", path=dest_root))
+    ws.detailPanel.begin_file_drag_out(export_grp.id, outside_pt)
+    assert ws.detailPanel.finish_file_drag_out(outside_pt) is True
+
+    exported_dir = dest_root / "ExportRoot"
+    assert (exported_dir / "a.txt").read_bytes() == b"NEW_A"
+    assert (exported_dir / "b.txt").read_bytes() == b"NEW_B"
+    assert (exported_dir / "Nested" / "c.txt").read_bytes() == b"NEW_C"
+
+    # 4. Merge into existing folder with conflicting files & 'Overwrite All' checkbox
+    (exported_dir / "keep_me.txt").write_bytes(b"KEEP_EXISTING")
+    (exported_dir / "a.txt").write_bytes(b"OLD_A")
+    (exported_dir / "b.txt").write_bytes(b"OLD_B")
+    (exported_dir / "Nested" / "c.txt").write_bytes(b"OLD_C")
+
+    prompt_calls = 0
+
+    def _fake_msgbox_exec(mb_self) -> int:
+        nonlocal prompt_calls
+        prompt_calls += 1
+        assert hasattr(mb_self, "overwriteAllCheckBox")
+        if prompt_calls == 1:
+            # First conflict (a.txt): skip
+            return 0
+        # Second conflict (b.txt): check 'Overwrite All' and confirm -> c.txt auto-overwrites without prompting
+        mb_self.overwriteAllCheckBox.setChecked(True)
+        return 1
+
+    monkeypatch.setattr(MessageBox, "exec", _fake_msgbox_exec)
+    ws.detailPanel.begin_file_drag_out(export_grp.id, outside_pt)
+    assert ws.detailPanel.finish_file_drag_out(outside_pt) is True
+
+    assert prompt_calls == 2
+    assert (exported_dir / "keep_me.txt").read_bytes() == b"KEEP_EXISTING"
+    assert (exported_dir / "a.txt").read_bytes() == b"OLD_A"
+    assert (exported_dir / "b.txt").read_bytes() == b"NEW_B"
+    assert (exported_dir / "Nested" / "c.txt").read_bytes() == b"NEW_C"
+
+    # 5. Same-named regular file blocks folder merge safely
+    file_block_dir = tmp_path / "BlockedByFile"
+    file_block_dir.mkdir()
+    (file_block_dir / "ExportRoot").write_bytes(b"NOT_A_DIR")
+    ws.detailPanel._drop_target_resolver = _StubResolver(
+        DropTargetResult("directory", path=file_block_dir)
+    )
+    ws.detailPanel.begin_file_drag_out(export_grp.id, outside_pt)
+    assert ws.detailPanel.finish_file_drag_out(outside_pt) is False
+    assert (file_block_dir / "ExportRoot").read_bytes() == b"NOT_A_DIR"
+
+
+def test_workspace_splitter_wide_handle_and_sidebar_toggle(
+    window: MainWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", lambda self: 1)
+    vault_path = tmp_path / "splitter_toggle.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("SplitTest!1")
+    uv.createConfirmEdit.setText("SplitTest!1")
+    uv.enableRecoveryCheck.setChecked(False)
+    uv._create_vault()
+
+    ws = window.workspaceView
+    window.show()
+    qapp.processEvents()
+
+    # 1. Handle grab width is widened and centered toggle button is visible
+    assert ws.splitter.handleWidth() >= 14
+    btn = ws.sidebarToggleBtn
+    assert btn is not None
+    assert btn.isVisible() is True
+    assert btn.text() == "‹"
+    assert btn.toolTip() == "收起左侧目录"
+    initial_width = ws.splitter.sizes()[0]
+    assert initial_width >= 200
+
+    # 2. One-click collapse hides sidebar while keeping toggle button visible & flipped
+    btn.click()
+    qapp.processEvents()
+    assert ws.splitter.sizes()[0] == 0
+    assert btn.isVisible() is True
+    assert btn.text() == "›"
+    assert btn.toolTip() == "展开左侧目录"
+
+    # 3. Clicking again restores previous sidebar width
+    btn.click()
+    qapp.processEvents()
+    restored_width = ws.splitter.sizes()[0]
+    assert restored_width >= 180
+    assert btn.text() == "‹"
+
+    # 4. Manual drag to left edge (0 width) automatically flips button so user can recover it
+    total = sum(ws.splitter.sizes())
+    ws.splitter.setSizes([0, total])
+    ws._on_splitter_moved(0, 1)
+    qapp.processEvents()
+    assert btn.text() == "›"
+
+    # English language switch updates toggle tooltip cleanly
+    set_language("en")
+    ws.retranslate_ui()
+    assert btn.toolTip() == "Expand Sidebar"
+
+    btn.click()
+    qapp.processEvents()
+    assert ws.splitter.sizes()[0] >= 180
+    assert btn.toolTip() == "Collapse Sidebar"

@@ -30,6 +30,7 @@ class MainWindow(QMainWindow):
         self._settings = settings_manager
         self._session: VaultSession | None = None
         self._clipboard = SecureClipboard(self)
+        self._applied_theme_dark: bool | None = None
 
         self.setWindowTitle(APP_NAME)
         icon = load_app_icon()
@@ -195,13 +196,24 @@ class MainWindow(QMainWindow):
         new_theme = "light" if isDarkTheme() else "dark"
         self._settings.settings.theme = new_theme
         self._settings.save()
-        apply_app_theme(new_theme)
-        self._apply_surface_theme()
+
+        self.setUpdatesEnabled(False)
+        try:
+            active_node_id = self.workspaceView.prepare_theme_switch()
+            apply_app_theme(new_theme)
+            self._apply_surface_theme()
+            self.workspaceView.finish_theme_switch(active_node_id)
+        finally:
+            self.setUpdatesEnabled(True)
 
     def _on_theme_changed(self) -> None:
         self._apply_surface_theme()
 
-    def _apply_surface_theme(self) -> None:
+    def _apply_surface_theme(self, *, force: bool = False) -> None:
+        dark = isDarkTheme()
+        if not force and self._applied_theme_dark == dark:
+            return
+        self._applied_theme_dark = dark
         self.setStyleSheet(build_surface_qss())
         apply_windows_titlebar_theme(self)
 

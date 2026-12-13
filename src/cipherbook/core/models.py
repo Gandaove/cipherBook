@@ -467,6 +467,26 @@ class Vault:
         self.touch()
         return True
 
+    def reorder_child(self, parent_id: str, node_id: str, new_index: int) -> bool:
+        """在父节点的全部直接子节点（字段/附件/子分组混合序列）中直接调整某一项的位置。"""
+        parent = self.find_by_id(parent_id)
+        if parent.node_type != NodeType.GROUP:
+            raise InvalidTreeOperationError("Parent must be a group node.")
+        old_index = next((i for i, c in enumerate(parent.children) if c.id == node_id), -1)
+        if old_index < 0:
+            raise NodeNotFoundError(f"Node '{node_id}' is not a direct child of '{parent_id}'.")
+
+        clamped_index = max(0, min(new_index, len(parent.children) - 1))
+        if clamped_index == old_index:
+            return False
+
+        moved = parent.children.pop(old_index)
+        parent.children.insert(clamped_index, moved)
+        parent.touch()
+        moved.touch()
+        self.touch()
+        return True
+
     def stats(self) -> dict[str, int]:
         groups = 0
         fields = 0

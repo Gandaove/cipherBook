@@ -171,6 +171,20 @@ def test_reorder_typed_child_preserves_other_node_types() -> None:
     with pytest.raises(NodeNotFoundError):
         vault.reorder_typed_child(grp.id, "missing-id", 0)
 
+    # Unified mixed-item reorder moves fields/files/subgroups across one another freely
+    assert vault.reorder_child(grp.id, f1.id, 0) is True
+    assert [c.id for c in grp.children] == [f1.id, sub_a.id, f3.id, f2.id, doc.id, sub_b.id]
+    assert vault.reorder_child(grp.id, sub_a.id, 99) is True
+    assert vault.children_last_id if False else [c.id for c in grp.children] == [
+        f1.id,
+        f3.id,
+        f2.id,
+        doc.id,
+        sub_b.id,
+        sub_a.id,
+    ]
+    assert vault.reorder_child(grp.id, f1.id, 0) is False
+
 
 def test_vault_index_consistency_and_fallback_rebuild() -> None:
     vault = Vault.new("IndexVault")

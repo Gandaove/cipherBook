@@ -8,7 +8,9 @@ from pathlib import Path
 
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import QApplication, QWidget
-from qfluentwidgets import Theme, isDarkTheme, setTheme, setThemeColor
+from qfluentwidgets import Theme, isDarkTheme, qconfig, setTheme, setThemeColor
+
+_ACCENT_COLOR = "#0F6CBD"
 
 UI_FONT_FAMILIES = [
     "Segoe UI Variable Text",
@@ -49,14 +51,16 @@ def configure_app_font(app: QApplication) -> None:
 
 
 def apply_app_theme(theme_name: str) -> None:
-    """Apply Fluent theme and accent color."""
+    """Apply Fluent theme and accent color once when needed."""
     mapping = {
         "dark": Theme.DARK,
         "light": Theme.LIGHT,
         "auto": Theme.AUTO,
     }
-    setTheme(mapping.get(theme_name, Theme.AUTO))
-    setThemeColor("#0F6CBD")
+    setTheme(mapping.get(theme_name, Theme.AUTO), save=False)
+    cur_color = qconfig.themeColor.value
+    if cur_color.name().lower() != _ACCENT_COLOR.lower():
+        setThemeColor(_ACCENT_COLOR, save=False)
 
 
 def apply_windows_titlebar_theme(window: QWidget) -> None:
@@ -91,8 +95,7 @@ def build_surface_qss() -> str:
             color: #E6EAF0;
         }}
         QSplitter::handle {{
-            background-color: #2D3139;
-            width: 1px;
+            background-color: transparent;
         }}
         QListWidget {{
             background-color: #23262C;
@@ -144,8 +147,10 @@ def build_surface_qss() -> str:
             border-radius: 8px;
             padding: 12px 16px;
             font-family: "Cascadia Mono", Consolas, monospace;
-            font-size: 15px;
+            font-size: 16px;
             font-weight: 600;
+            selection-background-color: #3B82F6;
+            selection-color: #FFFFFF;
         }}
         QLabel#DirtyPill {{
             background-color: rgba(245, 158, 11, 0.18);
@@ -174,8 +179,7 @@ def build_surface_qss() -> str:
         color: #1F2937;
     }}
     QSplitter::handle {{
-        background-color: #E5E7EB;
-        width: 1px;
+        background-color: transparent;
     }}
     QListWidget {{
         background-color: #FFFFFF;
@@ -221,14 +225,16 @@ def build_surface_qss() -> str:
         padding: 12px;
     }}
     QLabel#MonospaceBadge {{
-        background-color: #0F172A;
-        color: #F8FAFC;
-        border: 1px solid #1E293B;
+        background-color: #F1F5F9;
+        color: #111827;
+        border: 1px solid #CBD5E1;
         border-radius: 8px;
         padding: 12px 16px;
         font-family: "Cascadia Mono", Consolas, monospace;
-        font-size: 15px;
+        font-size: 16px;
         font-weight: 600;
+        selection-background-color: #0F6CBD;
+        selection-color: #FFFFFF;
     }}
     QLabel#DirtyPill {{
         background-color: #FEF3C7;

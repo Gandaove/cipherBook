@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -13,7 +13,9 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QPlainTextEdit,
     QSplitter,
+    QSplitterHandle,
     QTextEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -28,6 +30,7 @@ from qfluentwidgets import (
     SimpleCardWidget,
     StrongBodyLabel,
     ToolButton,
+    isDarkTheme,
 )
 
 from cipherbook.core.container import VaultSession, save_vault_session
@@ -41,6 +44,152 @@ from cipherbook.ui.dialogs.help_dialog import HelpDialog
 from cipherbook.ui.dialogs.password_gen_dialog import PasswordGeneratorDialog
 from cipherbook.ui.dialogs.security_dialog import SecuritySettingsDialog
 from cipherbook.ui.tree_panel import VaultTreePanel
+
+
+class _WorkspaceSplitterHandle(QSplitterHandle):
+    """Wide horizontal splitter handle with an embedded sidebar collapse/expand pill button."""
+
+    toggle_requested = Signal()
+
+    def __init__(self, orientation: Qt.Orientation, parent: QSplitter) -> None:
+        super().__init__(orientation, parent)
+        self._hovered = False
+        self._collapsed = False
+        self._styled_dark: bool | None = None
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.SplitHCursor)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addStretch(1)
+
+        self.toggleBtn = QToolButton(self)
+        self.toggleBtn.setObjectName("SidebarToggleBtn")
+        self.toggleBtn.setFixedSize(16, 56)
+        self.toggleBtn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggleBtn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.toggleBtn.clicked.connect(self.toggle_requested.emit)
+        layout.addWidget(self.toggleBtn)
+
+        layout.addStretch(1)
+        self.set_collapsed(False)
+        self.apply_theme_style()
+
+    def sizeHint(self) -> QSize:
+        base = super().sizeHint()
+        return QSize(16, base.height())
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self._collapsed = collapsed
+        self.toggleBtn.setText("›" if collapsed else "‹")
+        self.toggleBtn.setToolTip(
+            t("ws.expand_sidebar_tip") if collapsed else t("ws.collapse_sidebar_tip")
+        )
+
+    def retranslate_ui(self) -> None:
+        self.set_collapsed(self._collapsed)
+
+    def apply_theme_style(self, *, force: bool = False) -> None:
+        dark = isDarkTheme()
+        if not force and self._styled_dark == dark:
+            return
+        self._styled_dark = dark
+        if dark:
+            bg = "#262A33"
+            hover_bg = "#323846"
+            fg = "#CBD5E1"
+            hover_fg = "#93C5FD"
+            bd = "#3A404D"
+            hover_bd = "#3B82F6"
+        else:
+            bg = "#FFFFFF"
+            hover_bg = "#E8F2FC"
+            fg = "#475569"
+            hover_fg = "#0F6CBD"
+            bd = "#CBD5E1"
+            hover_bd = "#0F6CBD"
+        self.toggleBtn.setStyleSheet(
+            f"QToolButton#SidebarToggleBtn {{"
+            f" background-color: {bg}; color: {fg};"
+            f" border: 1px solid {bd}; border-radius: 7px;"
+            f" font-size: 15px; font-weight: 700; padding: 0px;"
+            f"}}"
+            f"QToolButton#SidebarToggleBtn:hover {{"
+            f" background-color: {hover_bg}; color: {hover_fg}; border-color: {hover_bd};"
+            f"}}"
+        )
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        self.apply_theme_style()
+        painter = QPainter(self)
+        dark = isDarkTheme()
+        if self._hovered:
+            tint = QColor(59, 130, 246, 26) if dark else QColor(15, 108, 189, 20)
+            painter.fillRect(self.rect(), tint)
+
+        cx = self.width() // 2
+        if self._hovered:
+            line_color = QColor("#3B82F6" if dark else "#0F6CBD")
+            line_w = 2
+        else:
+            line_color = QColor("#2D3139" if dark else "#DCE1E8")
+            line_w = 1
+        painter.setPen(QPen(line_color, line_w))
+        btn_g = self.toggleBtn.geometry()
+        if btn_g.top() > 4:
+            painter.drawLine(cx, 4, cx, btn_g.top() - 4)
+        if btn_g.bottom() < self.height() - 4:
+            painter.drawLine(cx, btn_g.bottom() + 4, cx, self.height() - 4)
+        painter.end()
+
+
+class _WorkspaceSplitter(QSplitter):
+    """Horizontal splitter exposing a wide drag zone and centered sidebar toggle button."""
+
+    sidebar_toggle_requested = Signal()
+
+    def __init__(self, orientation: Qt.Orientation, parent: QWidget | None = None) -> None:
+        super().__init__(orientation, parent)
+        self.setHandleWidth(16)
+        self.setChildrenCollapsible(True)
+        self._sidebar_handle: _WorkspaceSplitterHandle | None = None
+
+    def createHandle(self) -> QSplitterHandle:
+        handle = _WorkspaceSplitterHandle(self.orientation(), self)
+        handle.toggle_requested.connect(self.sidebar_toggle_requested.emit)
+        self._sidebar_handle = handle
+        return handle
+
+    def handle_widget(self) -> _WorkspaceSplitterHandle | None:
+        if self._sidebar_handle is None and self.count() > 1:
+            self.handle(1)
+        return self._sidebar_handle
+
+    def handle_toggle_button(self) -> QToolButton | None:
+        hw = self.handle_widget()
+        return hw.toggleBtn if hw is not None else None
+
+    def sync_collapsed_state(self, collapsed: bool) -> None:
+        hw = self.handle_widget()
+        if hw is not None:
+            hw.set_collapsed(collapsed)
+
+    def refresh_theme(self) -> None:
+        hw = self.handle_widget()
+        if hw is not None:
+            hw.apply_theme_style(force=True)
+            hw.update()
 
 
 class WorkspaceView(QWidget):
@@ -62,6 +211,7 @@ class WorkspaceView(QWidget):
         self._clipboard = clipboard
         self._session: VaultSession | None = None
         self._history = FieldHistoryManager(max_steps=MAX_HISTORY_STEPS)
+        self._saved_sidebar_width = 300
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 12)
@@ -140,14 +290,18 @@ class WorkspaceView(QWidget):
         root.addWidget(self.searchResultsCard)
 
         # Main split workspace
-        self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.splitter = _WorkspaceSplitter(Qt.Orientation.Horizontal, self)
         self.treePanel = VaultTreePanel(self.splitter)
         self.detailPanel = VaultDetailPanel(self.splitter)
         self.splitter.addWidget(self.treePanel)
         self.splitter.addWidget(self.detailPanel)
+        self.splitter.setCollapsible(0, True)
+        self.splitter.setCollapsible(1, False)
         self.splitter.setSizes([300, 760])
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
+        self.splitter.sidebar_toggle_requested.connect(self.toggle_sidebar)
+        self.splitter.splitterMoved.connect(self._on_splitter_moved)
         root.addWidget(self.splitter, 1)
 
         # Signals
@@ -159,6 +313,7 @@ class WorkspaceView(QWidget):
         self.detailPanel.node_navigate.connect(self._navigate_to_node)
         self.detailPanel.back_requested.connect(self.go_parent)
         self.detailPanel.tree_mutated.connect(self._on_detail_mutated)
+        self.detailPanel.child_reordered.connect(self._on_detail_child_reordered)
         self.detailPanel.copy_requested.connect(self._copy_to_clipboard)
         self.detailPanel.field_action_recorded.connect(self._record_field_action)
 
@@ -314,6 +469,53 @@ class WorkspaceView(QWidget):
         self._mark_dirty()
         self.treePanel.refresh()
 
+    def _on_detail_child_reordered(self, parent_id: str, node_id: str, new_index: int) -> None:
+        self._mark_dirty()
+        if not self.treePanel.reorder_child_item(parent_id, node_id, new_index):
+            self.treePanel.refresh()
+
+    def prepare_theme_switch(self) -> str | None:
+        """Evict cached detail pages prior to global theme re-styling."""
+        cur_id = self.detailPanel.current_node_id
+        self.detailPanel.invalidate_cache()
+        return cur_id
+
+    def finish_theme_switch(self, node_id: str | None) -> None:
+        """Restore the active detail page and tree icons after a theme switch."""
+        self.splitter.refresh_theme()
+        if self._session is None:
+            return
+        self.treePanel.refresh_icons()
+        if node_id:
+            self.detailPanel.show_node(node_id)
+
+    @property
+    def sidebarToggleBtn(self) -> QToolButton | None:
+        """Button centered on the splitter handle to collapse or expand the directory sidebar."""
+        return self.splitter.handle_toggle_button()
+
+    def _on_splitter_moved(self, _pos: int, _index: int) -> None:
+        sizes = self.splitter.sizes()
+        if len(sizes) >= 2:
+            if sizes[0] > 0:
+                self._saved_sidebar_width = max(180, sizes[0])
+            self.splitter.sync_collapsed_state(sizes[0] == 0)
+
+    def toggle_sidebar(self) -> None:
+        """Collapse the left directory sidebar to width 0, or restore it cleanly."""
+        sizes = self.splitter.sizes()
+        if len(sizes) < 2:
+            return
+        total = sum(sizes) or max(900, self.splitter.width())
+        if sizes[0] > 0:
+            self._saved_sidebar_width = max(180, sizes[0])
+            self.splitter.setSizes([0, total])
+            self.splitter.sync_collapsed_state(True)
+        else:
+            restore_w = min(max(180, self._saved_sidebar_width), max(220, total - 320))
+            self.splitter.setSizes([restore_w, max(200, total - restore_w)])
+            self.splitter.sync_collapsed_state(False)
+
     def _sync_dirty_ui(self) -> None:
         dirty = bool(self._session and self._session.dirty)
         self.dirtyBadge.setVisible(dirty)
@@ -429,6 +631,9 @@ class WorkspaceView(QWidget):
         self.lockBtn.setText(t("ws.lock_btn"))
         self.lockBtn.setToolTip(t("ws.lock_tip"))
         self._sync_history_ui()
+        hw = self.splitter.handle_widget()
+        if hw is not None:
+            hw.retranslate_ui()
         self.treePanel.retranslate_ui()
         self.detailPanel.retranslate_ui()
         if self.searchEdit.text().strip():
