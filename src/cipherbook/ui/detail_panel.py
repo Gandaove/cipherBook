@@ -139,17 +139,22 @@ class _FieldDragHandle(QLabel):
 
 
 class _DraggableFieldCard(SimpleCardWidget):
-    """Field card supporting live-sliding vertical reorder from its body or left grip."""
+    """Field card allowing live-sliding drag only inside its left/middle content zone."""
 
     def __init__(self, field_id: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._field_id = field_id
         self._drag_start_global: QPoint | None = None
         self._drag_started = False
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
-        self.setToolTip(t("detail.drag_reorder_tip"))
+        self._drag_zone: QWidget | None = None
+        self._drag_children: set[QWidget] = set()
+
+    def set_drag_zone(self, zone: QWidget) -> None:
+        self._drag_zone = zone
+        zone.installEventFilter(self)
 
     def register_drag_child(self, widget: QWidget) -> None:
+        self._drag_children.add(widget)
         widget.installEventFilter(self)
 
     def _find_reorder_list(self) -> _ReorderableFieldList | None:
@@ -164,15 +169,25 @@ class _DraggableFieldCard(SimpleCardWidget):
         if active:
             accent = "#3B82F6" if isDarkTheme() else "#0F6CBD"
             self.setStyleSheet(f"SimpleCardWidget {{ border: 1.5px solid {accent}; border-radius: 8px; }}")
+            if self._drag_zone is not None:
+                self._drag_zone.setCursor(Qt.CursorShape.ClosedHandCursor)
         else:
             self.setStyleSheet("")
+            if self._drag_zone is not None:
+                self._drag_zone.setCursor(Qt.CursorShape.OpenHandCursor)
 
     def eventFilter(self, watched, event) -> bool:
+        if watched is not self._drag_zone and watched not in self._drag_children:
+            return super().eventFilter(watched, event)
         etype = event.type()
         if etype == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
             if event.button() == Qt.MouseButton.LeftButton:
                 self._drag_start_global = event.globalPosition().toPoint()
                 self._drag_started = False
+                if watched is self._drag_zone and self._drag_zone is not None:
+                    self._drag_zone.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    event.accept()
+                    return True
         elif etype == QEvent.Type.MouseMove and isinstance(event, QMouseEvent):
             if (event.buttons() & Qt.MouseButton.LeftButton) and (
                 self._drag_started or self._drag_start_global is not None
@@ -189,49 +204,17 @@ class _DraggableFieldCard(SimpleCardWidget):
                     return True
         elif etype == QEvent.Type.MouseButtonRelease and isinstance(event, QMouseEvent):
             self._drag_start_global = None
+            if self._drag_zone is not None:
+                self._drag_zone.setCursor(Qt.CursorShape.OpenHandCursor)
             if self._drag_started:
                 self._drag_started = False
                 field_list = self._find_reorder_list()
                 if field_list is not None:
                     field_list.finish_live_drag()
                 return True
+            if watched is self._drag_zone:
+                return True
         return super().eventFilter(watched, event)
-
-    def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_start_global = event.globalPosition().toPoint()
-            self._drag_started = False
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if (event.buttons() & Qt.MouseButton.LeftButton) and (
-            self._drag_started or self._drag_start_global is not None
-        ):
-            cur_global = event.globalPosition().toPoint()
-            field_list = self._find_reorder_list()
-            if not self._drag_started and self._drag_start_global is not None:
-                if (cur_global - self._drag_start_global).manhattanLength() >= QApplication.startDragDistance():
-                    if field_list is not None and field_list.begin_live_drag(self, self._drag_start_global):
-                        self._drag_started = True
-                        self._drag_start_global = None
-            if self._drag_started and field_list is not None:
-                field_list.update_live_drag(cur_global)
-                event.accept()
-                return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        self._drag_start_global = None
-        if self._drag_started:
-            self._drag_started = False
-            field_list = self._find_reorder_list()
-            if field_list is not None:
-                field_list.finish_live_drag()
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
-        super().mouseReleaseEvent(event)
 
 
 class _ReorderableFieldList(QWidget):
@@ -840,8 +823,20 @@ class VaultDetailPanel(QWidget):
 
     def _build_field_row_card(self, fld: VaultNode, parent: QWidget | None = None) -> QWidget:
         card = _DraggableFieldCard(fld.id, parent or self)
-        row = QHBoxLayout(card)
-        row.setContentsMargins(16, 12, 14, 12)
+        outer = QHBoxLayout(card)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # 左侧+中部内容区域允许拖动排序；右侧操作按钮区（含密码/网页/复制/编辑/删除及周边留白）禁止触发拖拽
+        drag_zone = QWidget(card)
+        drag_zone.setObjectName("FieldDragZone")
+        drag_zone.setStyleSheet("background: transparent;")
+        drag_zone.setCursor(Qt.CursorShape.OpenHandCursor)
+        drag_zone.setToolTip(t("detail.drag_reorder_tip"))
+        card.set_drag_zone(drag_zone)
+
+        row = QHBoxLayout(drag_zone)
+        row.setContentsMargins(16, 12, 8, 12)
         row.setSpacing(12)
 
         kind_icon = {
@@ -851,11 +846,11 @@ class VaultDetailPanel(QWidget):
             FieldKind.TEXT: FluentIcon.TAG,
         }.get(fld.field_kind, FluentIcon.TAG)
 
-        drag_handle = _FieldDragHandle(card)
+        drag_handle = _FieldDragHandle(drag_zone)
         card.register_drag_child(drag_handle)
         row.addWidget(drag_handle)
 
-        icon_btn = ToolButton(_cached_icon(kind_icon), card)
+        icon_btn = ToolButton(_cached_icon(kind_icon), drag_zone)
         icon_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         icon_btn.setToolTip(t("detail.view_field_tip"))
         icon_btn.clicked.connect(lambda: self.node_navigate.emit(fld.id))
@@ -864,20 +859,20 @@ class VaultDetailPanel(QWidget):
         text_col = QVBoxLayout()
         text_col.setSpacing(2)
         name_row = QHBoxLayout()
-        name_lbl = ClickableLabel(fld.name, card)
+        name_lbl = ClickableLabel(fld.name, drag_zone)
         name_lbl.setToolTip(t("detail.view_field_tip"))
         name_lbl.clicked.connect(lambda: self.node_navigate.emit(fld.id))
         card.register_drag_child(name_lbl)
         name_row.addWidget(name_lbl)
         if fld.tags:
-            tags_lbl = CaptionLabel(" · ".join(f"#{tag}" for tag in fld.tags), card)
+            tags_lbl = CaptionLabel(" · ".join(f"#{tag}" for tag in fld.tags), drag_zone)
             tags_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
             card.register_drag_child(tags_lbl)
             name_row.addWidget(tags_lbl)
         name_row.addStretch(1)
         text_col.addLayout(name_row)
 
-        val_label = BodyLabel("", card)
+        val_label = BodyLabel("", drag_zone)
         val_label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
         val_label.setCursor(Qt.CursorShape.OpenHandCursor)
         val_label.setWordWrap(True)
@@ -895,9 +890,18 @@ class VaultDetailPanel(QWidget):
 
         text_col.addWidget(val_label)
         row.addLayout(text_col, 1)
+        outer.addWidget(drag_zone, 1)
+
+        actions_zone = QWidget(card)
+        actions_zone.setObjectName("FieldActionsZone")
+        actions_zone.setStyleSheet("background: transparent;")
+        actions_zone.setCursor(Qt.CursorShape.ArrowCursor)
+        actions_row = QHBoxLayout(actions_zone)
+        actions_row.setContentsMargins(6, 12, 14, 12)
+        actions_row.setSpacing(8)
 
         if fld.field_kind == FieldKind.SECRET and fld.value:
-            eye_btn = ToggleToolButton(_cached_icon(FluentIcon.VIEW), card)
+            eye_btn = ToggleToolButton(_cached_icon(FluentIcon.VIEW), actions_zone)
             eye_btn.setToolTip(t("detail.toggle_secret_tip"))
 
             def _toggle_secret(checked: bool) -> None:
@@ -905,15 +909,15 @@ class VaultDetailPanel(QWidget):
                 eye_btn.setToolTip(t("pwd.toggle_tip_on") if checked else t("pwd.toggle_tip_off"))
 
             eye_btn.toggled.connect(_toggle_secret)
-            row.addWidget(eye_btn)
+            actions_row.addWidget(eye_btn)
 
         if fld.field_kind == FieldKind.URL and fld.value.strip():
-            open_url_btn = ToolButton(_cached_icon(FluentIcon.GLOBE), card)
+            open_url_btn = ToolButton(_cached_icon(FluentIcon.GLOBE), actions_zone)
             open_url_btn.setToolTip(t("detail.open_url_tip"))
             open_url_btn.clicked.connect(lambda: self._open_url(fld.value))
-            row.addWidget(open_url_btn)
+            actions_row.addWidget(open_url_btn)
 
-        copy_btn = ToolButton(_cached_icon(FluentIcon.COPY), card)
+        copy_btn = ToolButton(_cached_icon(FluentIcon.COPY), actions_zone)
         copy_btn.setToolTip(
             t("detail.copy_secret_tip")
             if fld.field_kind == FieldKind.SECRET
@@ -922,17 +926,18 @@ class VaultDetailPanel(QWidget):
         copy_btn.clicked.connect(
             lambda: self.copy_requested.emit(fld.value, fld.field_kind == FieldKind.SECRET)
         )
-        row.addWidget(copy_btn)
+        actions_row.addWidget(copy_btn)
 
-        edit_btn = ToolButton(_cached_icon(FluentIcon.EDIT), card)
+        edit_btn = ToolButton(_cached_icon(FluentIcon.EDIT), actions_zone)
         edit_btn.setToolTip(t("detail.edit_field_tip"))
         edit_btn.clicked.connect(lambda: self._edit_field(fld.id))
-        row.addWidget(edit_btn)
+        actions_row.addWidget(edit_btn)
 
-        del_btn = ToolButton(_cached_icon(FluentIcon.DELETE), card)
+        del_btn = ToolButton(_cached_icon(FluentIcon.DELETE), actions_zone)
         del_btn.setToolTip(t("detail.delete_field_tip"))
         del_btn.clicked.connect(lambda: self._delete_node(fld.id))
-        row.addWidget(del_btn)
+        actions_row.addWidget(del_btn)
+        outer.addWidget(actions_zone)
         return card
 
     def _build_file_row_card(self, file_node: VaultNode, parent: QWidget | None = None) -> QWidget:
@@ -1333,6 +1338,7 @@ class VaultDetailPanel(QWidget):
         target_id = parent.id if parent else self._vault.root.id
         self.invalidate_cache()
         self.tree_mutated.emit()
+        self.show_node(target_id)
         self.node_navigate.emit(target_id)
 
     def _export_node(self, node_id: str) -> None:

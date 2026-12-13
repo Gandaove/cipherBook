@@ -11,7 +11,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QDrag, QDragMoveEvent, QDropEvent, QFont, QMouseEvent
-from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPlainTextEdit, QStyleOptionViewItem
+from PySide6.QtWidgets import (
+    QApplication,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QStyleOptionViewItem,
+    QWidget,
+)
 from qfluentwidgets import (
     BodyLabel,
     BreadcrumbBar,
@@ -1254,3 +1261,64 @@ def test_detail_panel_field_vertical_drag_reorder(
     qapp.processEvents()
     dlg.accept()
     qapp.processEvents()
+
+    # Right-side action buttons zone (eye/copy/edit/delete & padding) must NOT trigger card dragging
+    active_list = ws.detailPanel._field_list_widget
+    assert active_list is not None
+    secret_card = active_list._cards[0]  # f2 ("Beta", FieldKind.SECRET)
+    drag_zone = secret_card.findChild(QWidget, "FieldDragZone")
+    actions_zone = secret_card.findChild(QWidget, "FieldActionsZone")
+    assert drag_zone is not None and actions_zone is not None
+    assert drag_zone.cursor().shape() == Qt.CursorShape.OpenHandCursor
+    assert actions_zone.cursor().shape() == Qt.CursorShape.ArrowCursor
+
+    eye_btn = actions_zone.findChildren(ToggleToolButton)[0]
+    for target_w in (actions_zone, eye_btn):
+        p0 = QPointF(2, 2)
+        g0 = QPointF(target_w.mapToGlobal(p0.toPoint()))
+        p1 = QPointF(2, 48)
+        g1 = QPointF(target_w.mapToGlobal(p1.toPoint()))
+        QApplication.sendEvent(
+            target_w,
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonPress,
+                p0,
+                g0,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        QApplication.sendEvent(
+            target_w,
+            QMouseEvent(
+                QMouseEvent.Type.MouseMove,
+                p1,
+                g1,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        assert active_list._dragging_card is None
+        QApplication.sendEvent(
+            target_w,
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonRelease,
+                p1,
+                g1,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+
+    # Deleting a field from the group detail view immediately refreshes without going blank
+    monkeypatch.setattr(MessageBox, "exec", lambda self: 1)
+    ws.detailPanel._delete_node(f4.id)
+    qapp.processEvents()
+    assert ws.detailPanel.current_node_id == grp.id
+    assert ws.detailPanel.pageStack.currentWidget() is not ws.detailPanel._transientScroll
+    assert ws.detailPanel._field_list_widget is not None
+    assert len(ws.detailPanel._field_list_widget._cards) == 3
+    assert [c.name for c in grp.children if c.node_type == NodeType.FIELD] == ["Beta", "Gamma", "Alpha"]
