@@ -26,6 +26,16 @@ NONCE_SIZE = 12
 KEYFILE_CHUNK_SIZE = 65536
 BASE32_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
 
+# 防止恶意篡改 KDF 参数导致的内存耗尽或拒绝服务攻击（Pre-MAC DoS）
+MIN_KDF_TIME_COST = 1
+MAX_KDF_TIME_COST = 32
+MIN_KDF_MEMORY_COST = 8192
+MAX_KDF_MEMORY_COST = 1048576
+MIN_KDF_PARALLELISM = 1
+MAX_KDF_PARALLELISM = 16
+REQUIRED_HASH_LEN = 32
+MIN_WRAPPED_DEK_SIZE = DEK_SIZE + 16
+
 
 class AuthMode(StrEnum):
     """Supported credential modes for key slots."""
@@ -64,15 +74,40 @@ class KdfParams:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> KdfParams:
+        if not isinstance(raw, dict):
+            raise InvalidVaultFormatError("Malformed KDF parameters in vault header.")
         name = str(raw.get("name", "argon2id"))
         if name != "argon2id":
             raise InvalidVaultFormatError(f"Unsupported KDF algorithm: {name}")
+        try:
+            raw_time = raw["time_cost"]
+            raw_mem = raw["memory_cost"]
+            raw_par = raw["parallelism"]
+            raw_hash = raw.get("hash_len", REQUIRED_HASH_LEN)
+            if any(isinstance(v, bool) for v in (raw_time, raw_mem, raw_par, raw_hash)):
+                raise InvalidVaultFormatError("Invalid boolean KDF parameter.")
+            time_cost = int(raw_time)
+            memory_cost = int(raw_mem)
+            parallelism = int(raw_par)
+            hash_len = int(raw_hash)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise InvalidVaultFormatError("Malformed KDF parameters in vault header.") from exc
+
+        if not (MIN_KDF_TIME_COST <= time_cost <= MAX_KDF_TIME_COST):
+            raise InvalidVaultFormatError(f"Out-of-bounds KDF time_cost: {time_cost}")
+        if not (MIN_KDF_MEMORY_COST <= memory_cost <= MAX_KDF_MEMORY_COST):
+            raise InvalidVaultFormatError(f"Out-of-bounds KDF memory_cost: {memory_cost}")
+        if not (MIN_KDF_PARALLELISM <= parallelism <= MAX_KDF_PARALLELISM):
+            raise InvalidVaultFormatError(f"Out-of-bounds KDF parallelism: {parallelism}")
+        if hash_len != REQUIRED_HASH_LEN:
+            raise InvalidVaultFormatError(f"Unsupported KDF hash_len: {hash_len}")
+
         return cls(
             name=name,
-            time_cost=int(raw["time_cost"]),
-            memory_cost=int(raw["memory_cost"]),
-            parallelism=int(raw["parallelism"]),
-            hash_len=int(raw.get("hash_len", 32)),
+            time_cost=time_cost,
+            memory_cost=memory_cost,
+            parallelism=parallelism,
+            hash_len=hash_len,
         )
 
 
@@ -132,17 +167,28 @@ class KeySlot:
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> KeySlot:
         try:
-            return cls(
+            salt = base64.b64decode(raw["salt"], validate=True)
+            wrap_nonce = base64.b64decode(raw["wrap_nonce"], validate=True)
+            wrapped_dek = base64.b64decode(raw["wrapped_dek"], validate=True)
+            slot = cls(
                 slot_id=str(raw["slot_id"]),
                 slot_type=SlotType(raw["slot_type"]),
                 auth_mode=AuthMode(raw["auth_mode"]),
                 kdf=KdfParams.from_dict(raw["kdf"]),
-                salt=base64.b64decode(raw["salt"], validate=True),
-                wrap_nonce=base64.b64decode(raw["wrap_nonce"], validate=True),
-                wrapped_dek=base64.b64decode(raw["wrapped_dek"], validate=True),
+                salt=salt,
+                wrap_nonce=wrap_nonce,
+                wrapped_dek=wrapped_dek,
             )
         except (KeyError, ValueError, TypeError) as exc:
             raise InvalidVaultFormatError("Malformed key slot in vault header.") from exc
+
+        if (
+            len(slot.salt) != SALT_SIZE
+            or len(slot.wrap_nonce) != NONCE_SIZE
+            or len(slot.wrapped_dek) < MIN_WRAPPED_DEK_SIZE
+        ):
+            raise InvalidVaultFormatError("Invalid cryptographic field lengths in key slot.")
+        return slot
 
 
 def generate_dek() -> bytearray:
@@ -176,14 +222,9 @@ def hash_keyfile(path_or_bytes: Path | bytes) -> bytes:
 
 
 def generate_keyfile(target_path: Path) -> bytes:
-    """Create a high-entropy .cbkey file at target_path and return its exact bytes."""
-    raw_entropy = secrets.token_bytes(64)
-    encoded = base64.b64encode(raw_entropy).decode("ascii")
-    payload = (
-        "# Cipher Book Keyfile\n"
-        "# Keep this file safe and private. Losing it may prevent vault access.\n"
-        f"{encoded}\n"
-    ).encode("utf-8")
+    """Create a pure binary 512-bit opaque .cbkey file with zero plaintext metadata."""
+    # 直接生成 64 字节高熵随机二进制密钥文件，不保留任何明文注释头，防止文件身份特征泄露
+    payload = secrets.token_bytes(64)
     target_path = Path(target_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
     target_path.write_bytes(payload)

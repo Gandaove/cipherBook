@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import html
+import io
 import json
 import os
 import shutil
@@ -16,6 +17,8 @@ import msgpack
 import zstandard as zstd
 
 from cipherbook.core.crypto import (
+    DEK_SIZE,
+    NONCE_SIZE,
     AuthMode,
     Credentials,
     KdfParams,
@@ -45,6 +48,8 @@ HEADER_PREFIX_FMT = ">8sHI"
 HEADER_PREFIX_SIZE = struct.calcsize(HEADER_PREFIX_FMT)
 DEFAULT_COMPRESSION = "zstd"
 ZSTD_LEVEL = 6
+MAX_HEADER_BYTES = 2 * 1024 * 1024
+MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -87,9 +92,22 @@ class VaultSession:
         return self.recovery_slot is not None
 
     def lock(self) -> None:
-        """Zero sensitive key material and clear decrypted tree in memory."""
+        """Zero sensitive key material and recursively scrub all decrypted node data in memory."""
         zero_bytes(self.dek)
-        self.vault.root.children.clear()
+
+        def _scrub_node(node) -> None:
+            for child in node.children:
+                _scrub_node(child)
+            node.value = ""
+            node.note = ""
+            node.filename = ""
+            node.data = b""
+            node.tags.clear()
+            node.children.clear()
+
+        _scrub_node(self.vault.root)
+        self.vault._node_index.clear()
+        self.vault._parent_index.clear()
         self.dirty = False
 
 
@@ -103,8 +121,8 @@ def _parse_container_bytes(raw: bytes) -> tuple[dict[str, Any], bytes]:
     if version != CONTAINER_VERSION:
         raise InvalidVaultFormatError(f"Unsupported container version: {version}")
     header_end = HEADER_PREFIX_SIZE + header_len
-    if header_len <= 0 or header_end > len(raw):
-        raise InvalidVaultFormatError("Corrupted container header length.")
+    if header_len <= 0 or header_len > MAX_HEADER_BYTES or header_end > len(raw):
+        raise InvalidVaultFormatError("Corrupted or oversized container header length.")
 
     try:
         header = json.loads(raw[HEADER_PREFIX_SIZE:header_end].decode("utf-8"))
@@ -159,9 +177,21 @@ def _decompress_vault(compressed: bytes, compression: str) -> Vault:
     if compression != DEFAULT_COMPRESSION:
         raise InvalidVaultFormatError(f"Unsupported compression algorithm: {compression}")
     try:
-        raw_packed = zstd.ZstdDecompressor().decompress(compressed)
+        # 流式解压并严格限制最大解压体积，防御 Zstd 解压炸弹耗尽内存
+        dctx = zstd.ZstdDecompressor()
+        chunks: list[bytes] = []
+        total = 0
+        with dctx.stream_reader(io.BytesIO(compressed)) as reader:
+            while chunk := reader.read(65536):
+                total += len(chunk)
+                if total > MAX_DECOMPRESSED_BYTES:
+                    raise VaultCorruptedError("Decrypted vault payload exceeds maximum allowed size.")
+                chunks.append(chunk)
+        raw_packed = b"".join(chunks)
         data = msgpack.unpackb(raw_packed, raw=False)
         return Vault.from_dict(data)
+    except VaultCorruptedError:
+        raise
     except Exception as exc:
         raise VaultCorruptedError("Failed to decompress or parse decrypted vault payload.") from exc
 
@@ -277,6 +307,9 @@ def _open_with_slot_type(path: Path, creds: Credentials, slot_type: SlotType) ->
     except (KeyError, ValueError, TypeError) as exc:
         raise InvalidVaultFormatError("Malformed header fields in vault container.") from exc
 
+    if len(payload_nonce) != NONCE_SIZE or len(ciphertext) < 16:
+        raise InvalidVaultFormatError("Invalid payload nonce or ciphertext length.")
+
     target_slot = next((s for s in slots if s.slot_type == slot_type), None)
     if target_slot is None:
         raise SlotNotFoundError(f"No {slot_type.value} slot found in vault header.")
@@ -316,8 +349,14 @@ def open_vault_with_recovery(path: Path, recovery_key: str) -> VaultSession:
     return _open_with_slot_type(path, creds, SlotType.RECOVERY)
 
 
+def _ensure_unlocked_session(session: VaultSession) -> None:
+    if len(session.dek) != DEK_SIZE or not any(session.dek):
+        raise VaultCorruptedError("Cannot save a locked vault session (DEK has been zeroed).")
+
+
 def save_vault_session(session: VaultSession, create_backup: bool = True) -> None:
     """Serialize, compress, encrypt, and atomically write the full vault."""
+    _ensure_unlocked_session(session)
     session.vault.touch()
     compressed = _compress_vault(session.vault)
     payload_nonce, ciphertext = encrypt_payload(
@@ -343,6 +382,7 @@ def update_vault_slots(
     create_backup: bool = True,
 ) -> None:
     """Update key slots and header metadata without re-encrypting large payloads."""
+    _ensure_unlocked_session(session)
     session.key_slots = list(new_slots)
     if session.dirty or not session.path.is_file():
         save_vault_session(session, create_backup=create_backup)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -69,6 +71,8 @@ class UnlockView(QWidget):
         self._settings = settings_manager
         self._header_info: VaultHeaderInfo | None = None
         self._inspected_path: Path | None = None
+        self._failed_attempts: int = 0
+        self._cooldown_until: float = 0.0
         self.setAcceptDrops(True)
 
         root_layout = QVBoxLayout(self)
@@ -426,6 +430,9 @@ class UnlockView(QWidget):
         header: VaultHeaderInfo | None,
         inspected_path: Path | None = None,
     ) -> None:
+        if inspected_path != self._inspected_path:
+            self._failed_attempts = 0
+            self._cooldown_until = 0.0
         self._header_info = header
         self._inspected_path = inspected_path
         if header is None:
@@ -463,6 +470,17 @@ class UnlockView(QWidget):
         )
 
     def _unlock_vault(self) -> None:
+        remaining = self._cooldown_until - time.monotonic()
+        if remaining > 0:
+            InfoBar.warning(
+                t("unlock.cooldown_title"),
+                t("unlock.cooldown_msg", seconds=max(1, math.ceil(remaining))),
+                parent=self,
+                position=InfoBarPosition.TOP,
+                duration=2500,
+            )
+            return
+
         raw_path = self.openPathEdit.text().strip()
         if not raw_path or not Path(raw_path).is_file():
             InfoBar.warning(
@@ -512,6 +530,10 @@ class UnlockView(QWidget):
             )
             session = open_vault_file(path, creds)
         except CipherBookError as exc:
+            self._failed_attempts += 1
+            if self._failed_attempts >= 5:
+                delay = min(30.0, float(2 ** (self._failed_attempts - 5)))
+                self._cooldown_until = time.monotonic() + delay
             InfoBar.error(
                 t("unlock.fail_title"), str(exc), parent=self, position=InfoBarPosition.TOP
             )
@@ -522,6 +544,8 @@ class UnlockView(QWidget):
             )
             return
 
+        self._failed_attempts = 0
+        self._cooldown_until = 0.0
         self.clear_sensitive_inputs()
         self._settings.add_recent_file(path)
         self.vault_unlocked.emit(session)

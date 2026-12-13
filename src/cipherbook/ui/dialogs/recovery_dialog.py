@@ -46,6 +46,7 @@ from cipherbook.core.crypto import (
 )
 from cipherbook.core.exceptions import CipherBookError
 from cipherbook.core.i18n import t
+from cipherbook.services.clipboard import SecureClipboard
 from cipherbook.ui.widgets import TogglePasswordLineEdit
 
 
@@ -110,9 +111,11 @@ class RecoveryKeyDisplayDialog(MessageBoxBase):
         self.exportTxtBtn.clicked.connect(self._export_txt)
 
     def _copy_key(self) -> None:
-        cb = QApplication.clipboard()
-        if cb is not None:
-            cb.setText(self._recovery_key)
+        app = QApplication.instance()
+        if app is not None:
+            owner = self.window() if self.window() is not None else app
+            clip = SecureClipboard(owner)
+            clip.copy_text(self._recovery_key, is_secret=True, clear_after_seconds=30)
             InfoBar.success(
                 title=t("common.copied_title"),
                 content=t("rec.copied_msg"),
