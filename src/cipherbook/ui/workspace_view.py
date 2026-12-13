@@ -5,11 +5,15 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QPlainTextEdit,
     QSplitter,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -27,6 +31,7 @@ from qfluentwidgets import (
 )
 
 from cipherbook.core.container import VaultSession, save_vault_session
+from cipherbook.core.history import MAX_HISTORY_STEPS, FieldAction, FieldHistoryManager
 from cipherbook.core.i18n import t
 from cipherbook.core.search import SearchResult, search_vault
 from cipherbook.services.clipboard import SecureClipboard
@@ -56,6 +61,7 @@ class WorkspaceView(QWidget):
         self._settings = settings_manager
         self._clipboard = clipboard
         self._session: VaultSession | None = None
+        self._history = FieldHistoryManager(max_steps=MAX_HISTORY_STEPS)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 12)
@@ -81,6 +87,13 @@ class WorkspaceView(QWidget):
         bar.addWidget(self.searchEdit, 1)
         bar.addWidget(self.searchSecretsCheck)
 
+        self.undoBtn = ToolButton(FluentIcon.RETURN, bar_card)
+        self.undoBtn.setToolTip(t("ws.undo_tip"))
+        self.undoBtn.setEnabled(False)
+        self.redoBtn = ToolButton(FluentIcon.ROTATE, bar_card)
+        self.redoBtn.setToolTip(t("ws.redo_tip"))
+        self.redoBtn.setEnabled(False)
+
         self.pwdGenBtn = ToolButton(FluentIcon.VPN, bar_card)
         self.pwdGenBtn.setToolTip(t("ws.pwd_gen_tip"))
         self.securityBtn = ToolButton(FluentIcon.SETTING, bar_card)
@@ -95,6 +108,8 @@ class WorkspaceView(QWidget):
         self.lockBtn.setToolTip(t("ws.lock_tip"))
 
         for btn in (
+            self.undoBtn,
+            self.redoBtn,
             self.pwdGenBtn,
             self.securityBtn,
             self.helpBtn,
@@ -139,11 +154,13 @@ class WorkspaceView(QWidget):
         self.treePanel.node_selected.connect(self.detailPanel.show_node)
         self.treePanel.tree_mutated.connect(self._mark_dirty)
         self.treePanel.status_message.connect(self._show_status_toast)
+        self.treePanel.field_action_recorded.connect(self._record_field_action)
 
         self.detailPanel.node_navigate.connect(self._navigate_to_node)
         self.detailPanel.back_requested.connect(self.go_parent)
         self.detailPanel.tree_mutated.connect(self._on_detail_mutated)
         self.detailPanel.copy_requested.connect(self._copy_to_clipboard)
+        self.detailPanel.field_action_recorded.connect(self._record_field_action)
 
         self.searchEdit.textChanged.connect(self._run_search)
         self.searchEdit.searchSignal.connect(self._run_search)
@@ -151,6 +168,8 @@ class WorkspaceView(QWidget):
         self.searchSecretsCheck.stateChanged.connect(lambda: self._run_search(self.searchEdit.text()))
         self.searchList.itemClicked.connect(self._on_search_result_clicked)
 
+        self.undoBtn.clicked.connect(self.undo)
+        self.redoBtn.clicked.connect(self.redo)
         self.pwdGenBtn.clicked.connect(self._open_password_gen)
         self.securityBtn.clicked.connect(self._open_security_settings)
         self.helpBtn.clicked.connect(self._open_help)
@@ -159,6 +178,9 @@ class WorkspaceView(QWidget):
         self.lockBtn.clicked.connect(self.lock_requested.emit)
 
         # Shortcuts
+        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._on_undo_shortcut)
+        QShortcut(QKeySequence("Ctrl+Y"), self, activated=self._on_redo_shortcut)
+        QShortcut(QKeySequence("Ctrl+Shift+Z"), self, activated=self._on_redo_shortcut)
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self.save_now)
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
         QShortcut(QKeySequence("Ctrl+K"), self, activated=self._focus_search)
@@ -166,19 +188,23 @@ class WorkspaceView(QWidget):
         QShortcut(QKeySequence("Alt+Left"), self, activated=self.go_parent)
 
     def load_session(self, session: VaultSession) -> None:
+        self._history.clear()
         self._session = session
         self.vaultTitleLabel.setText(session.vault.name)
         self._sync_dirty_ui()
+        self._sync_history_ui()
         self._clear_search()
         self.treePanel.set_vault(session.vault, select_node_id=session.vault.root.id)
         self.detailPanel.set_vault(session.vault, node_id=session.vault.root.id)
 
     def clear_session(self) -> None:
+        self._history.clear()
         self._session = None
         self._clear_search()
         self.treePanel.set_vault(None)
         self.detailPanel.set_vault(None)
         self.dirtyBadge.setVisible(False)
+        self._sync_history_ui()
 
     def save_now(self) -> bool:
         if self._session is None:
@@ -201,6 +227,82 @@ class WorkspaceView(QWidget):
             position=InfoBarPosition.TOP,
             duration=2000,
         )
+        return True
+
+    def _record_field_action(self, action: FieldAction) -> None:
+        if self._session is None:
+            return
+        self._history.push(action)
+        self._sync_history_ui()
+
+    def _sync_history_ui(self) -> None:
+        has_session = self._session is not None
+        can_undo = has_session and self._history.can_undo
+        can_redo = has_session and self._history.can_redo
+        self.undoBtn.setEnabled(can_undo)
+        self.redoBtn.setEnabled(can_redo)
+        self.undoBtn.setToolTip(
+            t("ws.undo_tip_count", count=self._history.undo_count) if can_undo else t("ws.undo_tip")
+        )
+        self.redoBtn.setToolTip(
+            t("ws.redo_tip_count", count=self._history.redo_count) if can_redo else t("ws.redo_tip")
+        )
+
+    @staticmethod
+    def _can_run_history_shortcut() -> bool:
+        if QApplication.activeModalWidget() is not None:
+            return False
+        focused = QApplication.focusWidget()
+        return not isinstance(focused, (QLineEdit, QPlainTextEdit, QTextEdit))
+
+    def _on_undo_shortcut(self) -> None:
+        if self._can_run_history_shortcut():
+            self.undo()
+
+    def _on_redo_shortcut(self) -> None:
+        if self._can_run_history_shortcut():
+            self.redo()
+
+    def _apply_history_transition(self, result: tuple[FieldAction, str], *, is_undo: bool) -> None:
+        action, focus_id = result
+        was_viewing_field = self.detailPanel.current_node_id == action.node_id
+        display_id = action.node_id if (was_viewing_field and focus_id == action.node_id) else action.parent_id
+
+        self.detailPanel.invalidate_cache()
+        self._mark_dirty()
+        self.treePanel.refresh(select_node_id=display_id)
+        self.detailPanel.show_node(display_id)
+        if self.searchEdit.text().strip():
+            self._run_search(self.searchEdit.text())
+        self._sync_history_ui()
+
+        title_key = "ws.undone_title" if is_undo else "ws.redone_title"
+        InfoBar.info(
+            t(title_key),
+            t(action.label_key, name=action.field_name),
+            parent=self.window(),
+            position=InfoBarPosition.TOP,
+            duration=2000,
+        )
+
+    def undo(self) -> bool:
+        if self._session is None:
+            return False
+        result = self._history.undo(self._session.vault)
+        if result is None:
+            self._sync_history_ui()
+            return False
+        self._apply_history_transition(result, is_undo=True)
+        return True
+
+    def redo(self) -> bool:
+        if self._session is None:
+            return False
+        result = self._history.redo(self._session.vault)
+        if result is None:
+            self._sync_history_ui()
+            return False
+        self._apply_history_transition(result, is_undo=False)
         return True
 
     def _mark_dirty(self) -> None:
@@ -326,6 +428,7 @@ class WorkspaceView(QWidget):
         self.saveBtn.setToolTip(t("ws.save_tip"))
         self.lockBtn.setText(t("ws.lock_btn"))
         self.lockBtn.setToolTip(t("ws.lock_tip"))
+        self._sync_history_ui()
         self.treePanel.retranslate_ui()
         self.detailPanel.retranslate_ui()
         if self.searchEdit.text().strip():

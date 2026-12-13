@@ -1322,3 +1322,120 @@ def test_detail_panel_field_vertical_drag_reorder(
     assert ws.detailPanel._field_list_widget is not None
     assert len(ws.detailPanel._field_list_widget._cards) == 3
     assert [c.name for c in grp.children if c.node_type == NodeType.FIELD] == ["Beta", "Gamma", "Alpha"]
+
+
+def test_field_edit_and_delete_undo_redo_and_lock_scrub(
+    window: MainWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", lambda self: 1)
+    vault_path = tmp_path / "undo_redo.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("UndoRedo!1")
+    uv.createConfirmEdit.setText("UndoRedo!1")
+    uv.enableRecoveryCheck.setChecked(False)
+    uv._create_vault()
+
+    ws = window.workspaceView
+    vault = window._session.vault
+    grp = VaultNode.make_group("VaultGrp")
+    f1 = VaultNode.make_field("APIKey", "old-secret", FieldKind.SECRET, note="old-note")
+    f2 = VaultNode.make_field("Host", "example.com", FieldKind.URL)
+    vault.add_child(vault.root.id, grp)
+    vault.add_child(grp.id, f1)
+    vault.add_child(grp.id, f2)
+
+    ws.treePanel.refresh(select_node_id=grp.id)
+    ws._navigate_to_node(grp.id)
+    qapp.processEvents()
+
+    assert ws.undoBtn.isEnabled() is False
+    assert ws.redoBtn.isEnabled() is False
+
+    # 1. Edit field via mocked FieldEditDialog
+    class _FakeEditDlg:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def exec(self) -> int:
+            return 1
+
+        def field_name(self) -> str:
+            return "APIKey-V2"
+
+        def current_kind(self) -> FieldKind:
+            return FieldKind.SECRET
+
+        def field_value(self) -> str:
+            return "new-secret"
+
+        def field_tags(self) -> list[str]:
+            return ["prod"]
+
+        def field_note(self) -> str:
+            return "rotated"
+
+    monkeypatch.setattr("cipherbook.ui.detail_panel.FieldEditDialog", _FakeEditDlg)
+    ws.detailPanel._edit_field(f1.id)
+    qapp.processEvents()
+
+    assert f1.name == "APIKey-V2"
+    assert f1.value == "new-secret"
+    assert ws.undoBtn.isEnabled() is True
+    assert ws.redoBtn.isEnabled() is False
+    assert ws._history.undo_count == 1
+
+    # 2. Delete field f1 via detail panel
+    monkeypatch.setattr(MessageBox, "exec", lambda self: 1)
+    ws.detailPanel._delete_node(f1.id)
+    qapp.processEvents()
+
+    assert [c.id for c in grp.children] == [f2.id]
+    assert ws._history.undo_count == 2
+    assert len(ws.detailPanel._field_list_widget._cards) == 1
+
+    # 3. Undo delete -> f1 returns cleanly to original position 0 in both detail & tree
+    ws.undoBtn.click()
+    qapp.processEvents()
+    assert [c.id for c in grp.children] == [f1.id, f2.id]
+    restored = grp.children[0]
+    assert restored.name == "APIKey-V2"
+    assert restored.value == "new-secret"
+    assert len(ws.detailPanel._field_list_widget._cards) == 2
+    assert ws.treePanel._find_item(restored.id) is not None
+    assert ws._history.undo_count == 1
+    assert ws._history.redo_count == 1
+    assert ws.redoBtn.isEnabled() is True
+
+    # 4. Undo edit -> f1 reverts to original name/value/note
+    ws.undoBtn.click()
+    qapp.processEvents()
+    assert restored.name == "APIKey"
+    assert restored.value == "old-secret"
+    assert restored.note == "old-note"
+    assert ws.undoBtn.isEnabled() is False
+    assert ws._history.redo_count == 2
+
+    # 5. Redo edit & redo delete
+    ws.redoBtn.click()
+    qapp.processEvents()
+    assert restored.name == "APIKey-V2"
+    assert restored.value == "new-secret"
+
+    ws.redoBtn.click()
+    qapp.processEvents()
+    assert [c.id for c in grp.children] == [f2.id]
+    assert ws.redoBtn.isEnabled() is False
+
+    # 6. Locking vault clears and scrubs undo/redo stacks completely
+    window._lock_vault()
+    qapp.processEvents()
+    assert ws._history.undo_count == 0
+    assert ws._history.redo_count == 0
+    assert ws.undoBtn.isEnabled() is False
+    assert ws.redoBtn.isEnabled() is False

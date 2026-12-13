@@ -61,6 +61,12 @@ from qfluentwidgets import (
     isDarkTheme,
 )
 
+from cipherbook.core.history import (
+    FieldDeleteAction,
+    FieldEditAction,
+    FieldReorderAction,
+    FieldSnapshot,
+)
 from cipherbook.core.i18n import get_language, t
 from cipherbook.core.models import (
     FieldKind,
@@ -495,6 +501,7 @@ class VaultDetailPanel(QWidget):
     back_requested = Signal()
     tree_mutated = Signal()
     copy_requested = Signal(str, bool)
+    field_action_recorded = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1219,9 +1226,20 @@ class VaultDetailPanel(QWidget):
         if old_index < 0:
             return
         new_index = target_slot - 1 if target_slot > old_index else target_slot
-        if not self._vault.reorder_typed_child(group_id, field_id, new_index):
+        clamped_new = max(0, min(new_index, len(direct_fields) - 1))
+        field_name = direct_fields[old_index].name
+        if not self._vault.reorder_typed_child(group_id, field_id, clamped_new):
             return
         self.invalidate_cache()
+        self.field_action_recorded.emit(
+            FieldReorderAction(
+                node_id=field_id,
+                parent_id=group_id,
+                _field_name=field_name,
+                old_typed_index=old_index,
+                new_typed_index=clamped_new,
+            )
+        )
         self.tree_mutated.emit()
         self.show_node(group_id)
 
@@ -1247,6 +1265,7 @@ class VaultDetailPanel(QWidget):
         if self._vault is None:
             return
         fld = self._vault.find_by_id(node_id)
+        before = FieldSnapshot.from_node(fld)
         dlg = FieldEditDialog(
             self.window(),
             title=t("detail.edit_field_title", name=fld.name),
@@ -1265,7 +1284,18 @@ class VaultDetailPanel(QWidget):
         fld.note = dlg.field_note()
         fld.touch()
         self._vault.touch()
+        after = FieldSnapshot.from_node(fld)
         self.invalidate_cache()
+        if not before.content_equals(after):
+            parent = self._vault.find_parent(fld.id)
+            self.field_action_recorded.emit(
+                FieldEditAction(
+                    node_id=fld.id,
+                    parent_id=parent.id if parent else self._vault.root.id,
+                    before=before,
+                    after=after,
+                )
+            )
         self.tree_mutated.emit()
         if self._current_node_id:
             self.show_node(self._current_node_id)
@@ -1312,11 +1342,24 @@ class VaultDetailPanel(QWidget):
         if self._vault is None:
             return
         node = self._vault.find_by_id(node_id)
+        before = FieldSnapshot.from_node(node) if node.node_type == NodeType.FIELD else None
         dlg = RenameNodeDialog(self.window(), current_name=node.name)
         if not dlg.exec():
             return
         self._vault.rename_node(node_id, dlg.new_name())
         self.invalidate_cache()
+        if before is not None:
+            after = FieldSnapshot.from_node(node)
+            if not before.content_equals(after):
+                parent = self._vault.find_parent(node.id)
+                self.field_action_recorded.emit(
+                    FieldEditAction(
+                        node_id=node.id,
+                        parent_id=parent.id if parent else self._vault.root.id,
+                        before=before,
+                        after=after,
+                    )
+                )
         self.tree_mutated.emit()
         self.show_node(node_id)
 
@@ -1334,9 +1377,23 @@ class VaultDetailPanel(QWidget):
         confirm.cancelButton.setText(t("common.cancel"))
         if not confirm.exec():
             return
+
+        delete_action: FieldDeleteAction | None = None
+        if node.node_type == NodeType.FIELD and parent is not None:
+            child_idx = next((i for i, c in enumerate(parent.children) if c.id == node_id), 0)
+            delete_action = FieldDeleteAction(
+                node_id=node.id,
+                parent_id=parent.id,
+                child_index=child_idx,
+                _field_name=node.name,
+                node_snapshot=node.to_dict(),
+            )
+
         self._vault.remove_node(node_id)
         target_id = parent.id if parent else self._vault.root.id
         self.invalidate_cache()
+        if delete_action is not None:
+            self.field_action_recorded.emit(delete_action)
         self.tree_mutated.emit()
         self.show_node(target_id)
         self.node_navigate.emit(target_id)
