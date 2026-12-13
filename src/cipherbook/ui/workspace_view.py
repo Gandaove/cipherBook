@@ -603,7 +603,7 @@ class WorkspaceView(QWidget):
         dlg.exec()
 
     def _open_help(self) -> None:
-        HelpDialog(self.window()).exec()
+        HelpDialog(self.window(), mode="workspace").exec()
 
     def _open_security_settings(self) -> None:
         if self._session is None:

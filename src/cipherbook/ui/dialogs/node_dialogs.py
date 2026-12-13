@@ -145,7 +145,7 @@ class FieldEditDialog(_FastDialogBase):
         # Multiline note editor
         self.noteValueEdit = TextEdit(self)
         self.noteValueEdit.setPlaceholderText(t("fedit.note_ph"))
-        self.noteValueEdit.setMinimumHeight(130)
+        self.noteValueEdit.setMinimumHeight(160)
         self.viewLayout.addWidget(self.noteValueEdit)
 
         # Tags & memo
@@ -169,7 +169,7 @@ class FieldEditDialog(_FastDialogBase):
         else:
             self.textValueEdit.setText(value)
 
-        self.widget.setMinimumWidth(480)
+        self.widget.setMinimumWidth(600)
         self.yesButton.setText(t("common.save"))
         self.cancelButton.setText(t("common.cancel"))
 
@@ -263,7 +263,7 @@ class TemplateCreateDialog(_FastDialogBase):
         tip.setWordWrap(True)
         self.viewLayout.addWidget(tip)
 
-        self.widget.setMinimumWidth(450)
+        self.widget.setMinimumWidth(540)
         self.yesButton.setText(t("common.create"))
         self.cancelButton.setText(t("common.cancel"))
 
@@ -299,7 +299,7 @@ class RenameNodeDialog(_FastDialogBase):
         self.nameEdit.selectAll()
         self.viewLayout.addWidget(self.nameEdit)
 
-        self.widget.setMinimumWidth(380)
+        self.widget.setMinimumWidth(460)
         self.yesButton.setText(t("common.confirm"))
         self.cancelButton.setText(t("common.cancel"))
 

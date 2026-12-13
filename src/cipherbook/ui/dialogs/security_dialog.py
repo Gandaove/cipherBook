@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
@@ -70,7 +71,9 @@ class SecuritySettingsDialog(MessageBoxBase):
         self.pivot.setCurrentItem("general")
         self.stack.setCurrentIndex(0)
 
-        self.widget.setMinimumWidth(560)
+        self.widget.setMinimumWidth(700)
+        self.widget.setMaximumWidth(820)
+        self.stack.setMinimumHeight(340)
         self.yesButton.setText(t("sec.save_btn"))
         self.cancelButton.setText(t("common.close"))
 
@@ -100,8 +103,12 @@ class SecuritySettingsDialog(MessageBoxBase):
         self.hintEdit.setText(self._session.vault.hint)
         layout.addWidget(self.hintEdit)
 
-        layout.addWidget(CaptionLabel(t("sec.vault_id_line", id=self._session.vault.vault_id), tab))
-        layout.addWidget(CaptionLabel(t("sec.vault_path_line", path=self._session.path), tab))
+        vid_lbl = CaptionLabel(t("sec.vault_id_line", id=self._session.vault.vault_id), tab)
+        vid_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        vpath_lbl = CaptionLabel(t("sec.vault_path_line", path=self._session.path), tab)
+        vpath_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(vid_lbl)
+        layout.addWidget(vpath_lbl)
         layout.addStretch(1)
         self._add_tab("general", t("sec.tab.general"), tab)
 

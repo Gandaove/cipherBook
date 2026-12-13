@@ -102,7 +102,7 @@ class RecoveryKeyDisplayDialog(MessageBoxBase):
         self.confirmCheck = CheckBox(t("rec.confirm_chk"), self)
         self.viewLayout.addWidget(self.confirmCheck)
 
-        self.widget.setMinimumWidth(520)
+        self.widget.setMinimumWidth(620)
         self.yesButton.setText(t("common.done"))
         self.cancelButton.hide()
 
@@ -251,7 +251,7 @@ class RecoveryUnlockDialog(MessageBoxBase):
         s2_layout.addWidget(CaptionLabel(t("rec.keep_tip"), step2))
         self.stack.addWidget(step2)
 
-        self.widget.setMinimumWidth(500)
+        self.widget.setMinimumWidth(600)
         self.yesButton.setText(t("rec.finish_btn"))
         self.yesButton.setEnabled(False)
         self.cancelButton.setText(t("common.cancel"))

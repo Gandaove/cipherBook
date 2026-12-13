@@ -782,7 +782,7 @@ class UnlockView(QWidget):
         self.createBtn.setText(t("unlock.create_btn"))
 
     def _open_help(self) -> None:
-        HelpDialog(self.window()).exec()
+        HelpDialog(self.window(), mode="unlock").exec()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():

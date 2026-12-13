@@ -280,16 +280,76 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "detail.file_exported_title": "已导出文件",
         "detail.replace_dlg": "选择替换的新文件",
         "detail.file_replaced_title": "已更新文件内容",
-        # Dialogs: help
-        "help.title": "Cipher Book 使用说明",
-        "help.s1_title": "1. 树形目录与快捷进入",
-        "help.s1_desc": "左侧目录树支持任意层级分组、字段与文件；在右侧卡片中直接点击前面的图标或项目名称即可进入下级或查看详情；支持鼠标拖拽节点调整归属层级。",
-        "help.s2_title": "2. 文件压缩与内容预览",
-        "help.s2_desc": "可将本地文件或整个文件夹直接拖入右侧主面板进行 Zstd 压缩与加密保存；也可将加密附件或文件夹直接拖出到桌面或系统文件夹窗口导出（遇到同名文件夹自动合并，重复文件可逐一或全部覆盖）；点击文件即可查看图片与 UTF-8 文本的内容预览。",
-        "help.s3_title": "3. 解锁方式与应急恢复",
-        "help.s3_desc": "支持仅主密码、仅密钥文件或双因子组合解锁。推荐开启并离线备份「应急恢复码」，遗忘密码或丢失密钥文件时，可在解锁页底部通过恢复码无损找回并重设主凭据。",
-        "help.s4_title": "4. 常用快捷键与安全机制",
-        "help.s4_desc": "Ctrl+S 保存 · Ctrl+F / Ctrl+K 全局检索 · Ctrl+L 立即锁定。\n复制机密字段后剪贴板将按设置自动清空；长时间无操作会自动保存并锁定。",
+        # Dialogs: help (pre-unlock vs workspace)
+        "help.unlock.title": "Cipher Book 入门与解锁说明",
+        "help.unlock.s1_title": "1. 这款软件可以做什么？",
+        "help.unlock.s1_desc": (
+            "保存密码凭证：统一存放网站账号、机密密码、网址与私密笔记。\n"
+            "保存文件目录：支持放入图片、文档、压缩包或整个电脑文件夹。\n"
+            "无限层级分类：像电脑文件夹一样自由嵌套分组，查找更有条理。\n"
+            "单文件打包：所有内容整合在一个 .cbk 文件里，方便拷贝备份。\n"
+            "纯离线保护：不联网不上传云端，没有对应凭据任何人都打不开。"
+        ),
+        "help.unlock.s2_title": "2. 三种解锁凭据模式说明",
+        "help.unlock.s2_desc": (
+            "仅主密码：只输入一个主密码即可解锁，日常使用最省心。\n"
+            "仅密钥文件：用某个本地文件充当实体钥匙，选中即可解锁无需记密码。\n"
+            "生成密钥文件：新建时可选电脑任意文件，或点「生成」创建专属 .cbkey 文件。\n"
+            "密钥保管提示：请将密钥文件另存备份（如 U 盘），原文件丢失将无法打开。\n"
+            "主密码 + 密钥文件：每次必须同时输入密码并选对密钥文件，双保险最安全。"
+        ),
+        "help.unlock.s3_title": "3. 打开、新建与找回保险库",
+        "help.unlock.s3_desc": (
+            "打开已有文件：点「浏览」、从最近记录下拉选择，或直接把 .cbk 拖进窗口。\n"
+            "自动识别凭据：选中 .cbk 后界面自动显示所需密码框或密钥选择框。\n"
+            "新建保险库：切到「新建保险库」页，填好名称、路径与凭据方式即可创建。\n"
+            "开启应急恢复：新建时建议勾选应急恢复码，并把生成的恢复卡离线存好。\n"
+            "忘记密码找回：点底部「忘记密码或密钥文件」，凭备份恢复码可无损重设。"
+        ),
+        "help.unlock.s4_title": "4. 右上角快捷按钮",
+        "help.unlock.s4_desc": (
+            "中 / EN 按钮：一键切换软件中文或英文界面。\n"
+            "问号（？）按钮：随时打开查看本页入门说明。\n"
+            "明暗图标按钮：一键切换浅色或深色界面风格。"
+        ),
+        "help.ws.title": "Cipher Book 操作指南",
+        "help.ws.s1_title": "1. 左侧目录与侧边栏操作",
+        "help.ws.s1_desc": (
+            "点击查看内容：点击左侧任意分组或条目，右侧立即显示对应详情。\n"
+            "展开与折叠：点击条目左侧箭头展开/收起，顶部按钮可一键全部展开或折叠。\n"
+            "快速新建：点击目录栏右上角「+」按钮可新建子分组、模板或字段。\n"
+            "右键菜单：在目录项上右键可执行新建、重命名、导入、导出或删除。\n"
+            "调序与移入：按住左侧条目上下拖可调顺序，拖到分组中间可移入该分组。\n"
+            "拖出升至上级：按住条目向左拖入上级缩进列松手即可升级（虚线块预览落点）。\n"
+            "调节与收起侧栏：拖动中间宽分隔条调宽度；点中间「‹ / ›」一键收起或展开。"
+        ),
+        "help.ws.s2_title": "2. 右侧条目查看、编辑与排序",
+        "help.ws.s2_desc": (
+            "进入与返回：点卡片图标或标题进入下级；点返回按钮、面包屑、鼠标侧键或 Alt+← 返回。\n"
+            "卡片拖拽排序：按住卡片左侧「⋮⋮」把手或空白中部上下拖动，实时调整顺序。\n"
+            "文字可复制：卡片中的标题与内容文字可直接用鼠标划选复制，不会误触拖拽。\n"
+            "密码查看与复制：机密行点「眼睛」可常显/隐藏明文；点「复制」后将定时自动清空剪贴板。\n"
+            "网址快捷访问：网址行点击右侧「地球」按钮，可直接调用默认浏览器打开。\n"
+            "编辑与删除：点击右侧铅笔或垃圾桶按钮可随时修改内容或删除条目。"
+        ),
+        "help.ws.s3_title": "3. 文件与文件夹：拖入、替换与拖出导出",
+        "help.ws.s3_desc": (
+            "拖入保存：直接把电脑上的文件或整个文件夹拖到右侧主区域，自动存进当前分组。\n"
+            "在线预览：点击列表里的图片或文本文件，可直接在右侧查看内容预览。\n"
+            "替换文件：点击右侧循环按钮或「替换文件」，换新文件后标题会同步更新。\n"
+            "手动导出：点击保存按钮可弹出路径选择框，将单个文件或整个分组「另存为...」。\n"
+            "拖出直接导出：按住文件或分组卡片拖到桌面或资源管理器文件夹窗口，自动同名保存。\n"
+            "合并与覆盖：拖出文件夹若遇到同名目录会自动合并，重名文件支持跳过或勾选「全部覆盖」。\n"
+            "防误触保护：拖到回收站、普通文件或其它软件窗口时自动拦截，不会写入硬盘。"
+        ),
+        "help.ws.s4_title": "4. 撤销、搜索、保存与设置",
+        "help.ws.s4_desc": (
+            "撤销与重做：字段编辑、删除与调序支持点顶部按钮或按 Ctrl+Z / Ctrl+Y（最多 50 步）。\n"
+            "全局搜索：点搜索框或按 Ctrl+F / Ctrl+K 搜索全部分组；勾选「搜密码值」可匹配明文密码。\n"
+            "保存与锁定：改动在点「保存」(Ctrl+S) 后才写入文件；点「锁定」(Ctrl+L) 或超时自动保存锁定。\n"
+            "强密码生成：点击顶部钥匙按钮可自定义长度与字符类型，一键生成高强度随机密码。\n"
+            "安全与设置：点击顶部齿轮按钮可更换凭据、管理恢复码、设置锁定/剪贴板时长与切换语言。"
+        ),
         "help.ack": "我知道了",
         # Dialogs: password generator
         "pgen.title": "强密码生成器",
@@ -708,16 +768,76 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "detail.file_exported_title": "File Exported",
         "detail.replace_dlg": "Select Replacement File",
         "detail.file_replaced_title": "File Updated",
-        # Dialogs: help
-        "help.title": "Cipher Book User Guide",
-        "help.s1_title": "1. Tree Hierarchy & Quick Open",
-        "help.s1_desc": "Organize groups, fields, and files to any depth. Click an item's leading icon or title in the cards to enter or inspect it, and drag nodes in the tree to reorganize.",
-        "help.s2_title": "2. File Compression & Preview",
-        "help.s2_desc": "Drag local files or entire folders directly into the right main panel to compress with Zstd and encrypt; drag attachments or folders out to Desktop or an Explorer folder to export (existing folders merge automatically with per-file or overwrite-all confirmation); click files for image or UTF-8 text preview.",
-        "help.s3_title": "3. Unlock Modes & Recovery",
-        "help.s3_desc": "Supports password-only, keyfile-only, or 2FA unlock. Enable and store your Emergency Recovery Key offline to recover and reset credentials if you forget your password.",
-        "help.s4_title": "4. Shortcuts & Security",
-        "help.s4_desc": "Ctrl+S Save · Ctrl+F / Ctrl+K Global Search · Ctrl+L Lock Now.\nCopied secrets auto-clear from clipboard; inactivity timeout auto-saves and locks the vault.",
+        # Dialogs: help (pre-unlock vs workspace)
+        "help.unlock.title": "Cipher Book Getting Started",
+        "help.unlock.s1_title": "1. What Cipher Book Does",
+        "help.unlock.s1_desc": (
+            "Save credentials: store logins, masked passwords, URLs, and private notes together.\n"
+            "Save files & folders: import images, documents, archives, or entire folders.\n"
+            "Unlimited nesting: organize groups inside groups like regular computer folders.\n"
+            "Single vault file: everything lives inside one portable .cbk file for easy backup.\n"
+            "100% offline: no internet or cloud sync—only your credentials can open it."
+        ),
+        "help.unlock.s2_title": "2. Credential Modes Explained",
+        "help.unlock.s2_desc": (
+            "Password Only: remember and enter one master password—easiest for daily use.\n"
+            "Keyfile Only: select a local file as a physical key to unlock without typing a password.\n"
+            "Create keyfile: pick any existing file or click Generate for a dedicated .cbkey file.\n"
+            "Back up keyfile: save an extra copy safely (e.g., on a USB drive) in case of loss.\n"
+            "Password + Keyfile: requires both password and keyfile every time for maximum safety."
+        ),
+        "help.unlock.s3_title": "3. Opening, Creating & Recovering a Vault",
+        "help.unlock.s3_desc": (
+            "Open vault: click Browse, pick from Recent Vaults, or drag a .cbk file into the window.\n"
+            "Auto-detect mode: the screen automatically shows only the inputs that vault needs.\n"
+            "Create vault: switch to Create Vault, set a name, file path, and unlock mode.\n"
+            "Recovery key: keep Emergency Recovery Key enabled and store the recovery card offline.\n"
+            "Forgot access: click the bottom recovery link and enter your recovery key to reset."
+        ),
+        "help.unlock.s4_title": "4. Top-Right Quick Controls",
+        "help.unlock.s4_desc": (
+            "中 / EN button: switch interface language between Chinese and English.\n"
+            "Help (?) icon: open this Getting Started guide anytime.\n"
+            "Theme icon: switch between Light and Dark appearance."
+        ),
+        "help.ws.title": "Cipher Book User Guide",
+        "help.ws.s1_title": "1. Left Directory Tree & Sidebar Controls",
+        "help.ws.s1_desc": (
+            "Click to view: click any group or item on the left to display it on the right.\n"
+            "Expand & collapse: click branch arrows, or use top buttons to expand/collapse all.\n"
+            "Quick create: click '+' at the top of the tree to add subgroups, templates, or fields.\n"
+            "Right-click menu: right-click any node to add, rename, import, export, or delete.\n"
+            "Tree drag & drop: drag rows up/down to reorder, or drop onto a folder to move inside.\n"
+            "Move up a level: drag left into ancestor columns (a dashed block previews placement).\n"
+            "Resize & hide sidebar: drag the wide divider bar, or click '‹ / ›' to collapse/expand."
+        ),
+        "help.ws.s2_title": "2. Viewing, Editing & Reordering Items",
+        "help.ws.s2_desc": (
+            "Enter & go back: click card icon/title to enter; Back button, mouse Back, or Alt+← returns.\n"
+            "Drag to reorder: hold the '⋮⋮' grip or open middle area to drag cards up/down smoothly.\n"
+            "Copy text freely: drag across card titles or values to select and copy without triggering drag.\n"
+            "Password actions: click the eye icon to keep plaintext visible; Copy auto-clears secrets.\n"
+            "Open URLs: click the globe button on URL fields to launch in your default browser.\n"
+            "Edit & delete: use the right-side pencil or trash buttons to update or remove items."
+        ),
+        "help.ws.s3_title": "3. Files & Folders: Drag-In, Replace & Drag-Out Export",
+        "help.ws.s3_desc": (
+            "Drag in to store: drop computer files or entire folders onto the right panel to add them.\n"
+            "Instant preview: click stored images or text files to view them directly inside the app.\n"
+            "Replace file: click Replace File to swap content and automatically sync the card title.\n"
+            "Save a copy: click Save As on files or Export on groups to pick any destination folder.\n"
+            "Drag out to export: drag file or folder cards onto Desktop or an Explorer folder window.\n"
+            "Merge & overwrite: existing folders auto-merge; duplicates prompt with an Overwrite-all box.\n"
+            "Safe target check: dropping onto Recycle Bin, files, or other apps writes nothing."
+        ),
+        "help.ws.s4_title": "4. Undo, Search, Save & Settings",
+        "help.ws.s4_desc": (
+            "Undo & Redo: revert or reapply field edits, deletes, and reorders (Ctrl+Z / Ctrl+Y, 50 steps).\n"
+            "Global search: search all levels via Ctrl+F / Ctrl+K; check 'Search Secrets' if needed.\n"
+            "Save & Lock: edits stay in RAM until Save (Ctrl+S); Lock (Ctrl+L) or idle auto-saves & locks.\n"
+            "Password Generator: click the key icon to generate strong random passwords.\n"
+            "Security & Settings: click the gear icon for credentials, recovery keys, timers, and language."
+        ),
         "help.ack": "Got It",
         # Dialogs: password generator
         "pgen.title": "Password Generator",

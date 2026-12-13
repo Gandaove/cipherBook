@@ -84,7 +84,7 @@ class PasswordGeneratorDialog(MessageBoxBase):
             chk.setChecked(True)
             self.viewLayout.addWidget(chk)
 
-        self.widget.setMinimumWidth(460)
+        self.widget.setMinimumWidth(560)
         if select_mode:
             self.yesButton.setText(t("pgen.use_btn"))
             self.cancelButton.setText(t("common.cancel"))

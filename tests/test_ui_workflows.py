@@ -9,8 +9,8 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
-from PySide6.QtGui import QColor, QDrag, QDragEnterEvent, QDragMoveEvent, QDropEvent, QFont, QMouseEvent, QPalette
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtGui import QColor, QDrag, QDragEnterEvent, QDragMoveEvent, QDropEvent, QEnterEvent, QFont, QMouseEvent, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -2041,3 +2041,112 @@ def test_workspace_splitter_wide_handle_and_sidebar_toggle(
     qapp.processEvents()
     assert ws.splitter.sizes()[0] >= 180
     assert btn.toolTip() == "Collapse Sidebar"
+
+
+def test_split_help_dialogs_unlock_and_workspace_modes(
+    window: MainWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", lambda self: 1)
+    jargon_terms = ("Argon2id", "Zstd", "HMAC-SHA256", "MessagePack", "AEAD")
+
+    for lang in ("zh", "en"):
+        set_language(lang)
+        unlock_dlg = HelpDialog(window, mode="unlock")
+        ws_dlg = HelpDialog(window, mode="workspace")
+
+        assert unlock_dlg.titleLabel.text() != ws_dlg.titleLabel.text()
+        assert len(unlock_dlg.section_texts) == 4
+        assert len(ws_dlg.section_texts) == 4
+        assert len(unlock_dlg.section_cards) == 4
+        assert len(ws_dlg.section_cards) == 4
+        # Individual micro-bullet cards with generous spacing & enlarged width
+        assert len(unlock_dlg.item_cards) >= 18
+        assert len(ws_dlg.item_cards) >= 24
+        assert unlock_dlg.widget.minimumWidth() >= 700
+        assert ws_dlg.widget.minimumWidth() >= 700
+
+        # No QGraphicsEffect on inner cards (prevents nested painter warnings & layout distortion)
+        for sec in (*unlock_dlg.section_cards, *ws_dlg.section_cards):
+            assert sec.graphicsEffect() is None
+        for card in (*unlock_dlg.item_cards, *ws_dlg.item_cards):
+            assert card.graphicsEffect() is None
+            flags = card.textLabel.textInteractionFlags()
+            assert bool(flags & Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        # Outer-to-inner exclusive hover:
+        # hovering outer section highlights outer card; moving inward onto item turns outer calm
+        outer_sec = ws_dlg.section_cards[0]
+        inner_card = outer_sec.item_cards[0]
+        assert outer_sec._highlighted is False
+        assert inner_card._hovered is False
+
+        outer_sec.enterEvent(QEnterEvent(QPointF(8, 8), QPointF(8, 8), QPointF(8, 8)))
+        qapp.processEvents()
+        assert outer_sec._highlighted is True
+        assert inner_card._hovered is False
+
+        inner_card.enterEvent(QEnterEvent(QPointF(10, 10), QPointF(10, 10), QPointF(10, 10)))
+        qapp.processEvents()
+        assert inner_card._hovered is True
+        assert outer_sec._highlighted is False
+
+        inner_card.leaveEvent(QEvent(QEvent.Type.Leave))
+        qapp.processEvents()
+        assert inner_card._hovered is False
+        assert outer_sec._highlighted is True
+
+        outer_sec.leaveEvent(QEvent(QEvent.Type.Leave))
+        qapp.processEvents()
+        assert outer_sec._highlighted is False
+
+        unlock_body = "\n".join(f"{h}\n{d}" for h, d in unlock_dlg.section_texts)
+        ws_body = "\n".join(f"{h}\n{d}" for h, d in ws_dlg.section_texts)
+
+        for term in jargon_terms:
+            assert term not in unlock_body
+            assert term not in ws_body
+
+        # Unlock guide explains all 3 credential modes & recovery
+        assert ".cbkey" in unlock_body
+        assert ".cbk" in unlock_body
+        # Workspace guide covers drag-in/out, sidebar toggle, undo/redo, shortcuts
+        assert "Ctrl+Z" in ws_body
+        assert "Ctrl+S" in ws_body
+
+        unlock_dlg.close()
+        ws_dlg.close()
+
+    # Verify enlarged widths on settings and editor dialogs too
+    vault_path = tmp_path / "dlg_sizes.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("SizeTest!1")
+    uv.createConfirmEdit.setText("SizeTest!1")
+    uv.enableRecoveryCheck.setChecked(False)
+    uv._create_vault()
+
+    sec_dlg = SecuritySettingsDialog(window, window._session, window._settings)
+    edit_dlg = FieldEditDialog(window)
+    pgen_dlg = PasswordGeneratorDialog(window)
+    assert sec_dlg.widget.minimumWidth() >= 680
+    assert edit_dlg.widget.minimumWidth() >= 580
+    assert pgen_dlg.widget.minimumWidth() >= 540
+    sec_dlg.close()
+    edit_dlg.close()
+    pgen_dlg.close()
+
+    opened_modes: list[str] = []
+
+    def _spy_exec(self) -> int:
+        opened_modes.append(self.mode)
+        return 1
+
+    monkeypatch.setattr(HelpDialog, "exec", _spy_exec)
+    window.unlockView._open_help()
+    window.workspaceView._open_help()
+    assert opened_modes == ["unlock", "workspace"]
