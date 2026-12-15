@@ -1,4 +1,4 @@
-"""Vault security settings, slot rotation, recovery slot management, and app preferences."""
+"""Vault security settings, credential management, secret rotation, recovery, and app preferences."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QStackedWidget, QVBoxLay
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
+    CheckBox,
     ComboBox,
     FluentIcon,
     InfoBar,
@@ -19,16 +20,24 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     SegmentedWidget,
+    SmoothScrollArea,
     SpinBox,
     StrongBodyLabel,
     SubtitleLabel,
     SwitchButton,
+    isDarkTheme,
 )
 
-from cipherbook.core.container import VaultSession, save_vault_session, update_vault_slots
+from cipherbook.core.container import (
+    VaultSession,
+    rotate_dek_and_save,
+    save_vault_session,
+    update_vault_slots,
+)
 from cipherbook.core.crypto import (
     AuthMode,
     Credentials,
+    KdfParams,
     SlotType,
     generate_keyfile,
     generate_recovery_key,
@@ -41,7 +50,7 @@ from cipherbook.ui.widgets import TogglePasswordLineEdit
 
 
 class SecuritySettingsDialog(MessageBoxBase):
-    """Manage vault metadata, primary credentials, recovery slot, and client preferences."""
+    """Manage vault metadata, primary credentials, recovery key, and client preferences."""
 
     def __init__(
         self,
@@ -54,6 +63,8 @@ class SecuritySettingsDialog(MessageBoxBase):
         self._settings = settings_manager
         self.metadata_changed = False
         self.language_changed = False
+        self._staged_delete_pwd = False
+        self._staged_delete_kf = False
 
         self.titleLabel = SubtitleLabel(t("sec.title"), self)
         self.viewLayout.addWidget(self.titleLabel)
@@ -71,9 +82,9 @@ class SecuritySettingsDialog(MessageBoxBase):
         self.pivot.setCurrentItem("general")
         self.stack.setCurrentIndex(0)
 
-        self.widget.setMinimumWidth(700)
-        self.widget.setMaximumWidth(820)
-        self.stack.setMinimumHeight(340)
+        self.widget.setMinimumWidth(720)
+        self.widget.setMaximumWidth(860)
+        self.stack.setMinimumHeight(400)
         self.yesButton.setText(t("sec.save_btn"))
         self.cancelButton.setText(t("common.close"))
 
@@ -113,29 +124,66 @@ class SecuritySettingsDialog(MessageBoxBase):
         self._add_tab("general", t("sec.tab.general"), tab)
 
     def _build_credentials_tab(self) -> None:
-        tab = QWidget(self)
+        scroll = SmoothScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        tab = QWidget(scroll)
+        tab.setStyleSheet("background: transparent;")
         layout = QVBoxLayout(tab)
-        layout.setContentsMargins(0, 8, 0, 8)
+        layout.setContentsMargins(2, 8, 12, 8)
         layout.setSpacing(10)
 
-        current_mode = (
-            self._session.primary_slot.auth_mode if self._session.primary_slot else AuthMode.PASSWORD
-        )
-        layout.addWidget(
-            BodyLabel(t("sec.current_auth_line", mode=self._auth_mode_label(current_mode)), tab)
-        )
+        self.currentAuthLabel = StrongBodyLabel("", tab)
+        layout.addWidget(self.currentAuthLabel)
 
-        auth_modes = get_primary_auth_modes()
-        self.authCombo = ComboBox(tab)
-        for mode, label in auth_modes:
-            self.authCombo.addItem(label, userData=mode.value)
-        idx = next((i for i, (m, _) in enumerate(auth_modes) if m == current_mode), 0)
-        self.authCombo.setCurrentIndex(idx)
-        layout.addWidget(self.authCombo)
+        # Row 1: Master Password toggle + Delete
+        pwd_row = QHBoxLayout()
+        pwd_row.setSpacing(10)
+        self.pwdActionCheck = CheckBox("", tab)
+        self.deletePwdBtn = PushButton(FluentIcon.DELETE, t("common.delete"), tab)
+        pwd_row.addWidget(self.pwdActionCheck, 1)
+        pwd_row.addWidget(self.deletePwdBtn)
+        layout.addLayout(pwd_row)
 
+        # Row 2: Keyfile toggle + Delete
+        kf_row_hdr = QHBoxLayout()
+        kf_row_hdr.setSpacing(10)
+        self.kfActionCheck = CheckBox("", tab)
+        self.deleteKfBtn = PushButton(FluentIcon.DELETE, t("common.delete"), tab)
+        kf_row_hdr.addWidget(self.kfActionCheck, 1)
+        kf_row_hdr.addWidget(self.deleteKfBtn)
+        layout.addLayout(kf_row_hdr)
+
+        # Staged delete reminder caption
+        self.stagedDeleteLabel = CaptionLabel("", tab)
+        self.stagedDeleteLabel.setWordWrap(True)
+        self.stagedDeleteLabel.setStyleSheet(
+            f"color: {'#FBBF24' if isDarkTheme() else '#B45309'};"
+        )
+        self.stagedDeleteLabel.hide()
+        layout.addWidget(self.stagedDeleteLabel)
+
+        # Real-time old password verification section
+        self.oldPwdSection = QWidget(tab)
+        old_l = QVBoxLayout(self.oldPwdSection)
+        old_l.setContentsMargins(0, 4, 0, 0)
+        old_l.setSpacing(4)
+        old_l.addWidget(BodyLabel(t("sec.old_pwd_label"), self.oldPwdSection))
+        self.oldPwdEdit = TogglePasswordLineEdit(self.oldPwdSection)
+        self.oldPwdEdit.setPlaceholderText(t("sec.old_pwd_ph"))
+        self.oldPwdStatusLabel = CaptionLabel("", self.oldPwdSection)
+        self.oldPwdStatusLabel.hide()
+        old_l.addWidget(self.oldPwdEdit)
+        old_l.addWidget(self.oldPwdStatusLabel)
+        layout.addWidget(self.oldPwdSection)
+
+        # Add / Update password inputs
         self.pwdSection = QWidget(tab)
         pwd_l = QVBoxLayout(self.pwdSection)
-        pwd_l.setContentsMargins(0, 0, 0, 0)
+        pwd_l.setContentsMargins(0, 4, 0, 0)
+        pwd_l.setSpacing(6)
         self.newPwdEdit = TogglePasswordLineEdit(self.pwdSection)
         self.newPwdEdit.setPlaceholderText(t("rec.new_pwd_ph"))
         self.confirmPwdEdit = TogglePasswordLineEdit(self.pwdSection)
@@ -144,9 +192,10 @@ class SecuritySettingsDialog(MessageBoxBase):
         pwd_l.addWidget(self.confirmPwdEdit)
         layout.addWidget(self.pwdSection)
 
+        # Add / Update keyfile inputs
         self.kfSection = QWidget(tab)
         kf_l = QVBoxLayout(self.kfSection)
-        kf_l.setContentsMargins(0, 0, 0, 0)
+        kf_l.setContentsMargins(0, 4, 0, 0)
         kf_row = QHBoxLayout()
         self.kfPathEdit = LineEdit(self.kfSection)
         self.kfPathEdit.setPlaceholderText(t("sec.kf_ph"))
@@ -158,21 +207,33 @@ class SecuritySettingsDialog(MessageBoxBase):
         kf_l.addLayout(kf_row)
         layout.addWidget(self.kfSection)
 
+        # Plain-language secret factor rotation option
+        self.rotateSecretCheck = CheckBox(t("sec.rotate_secret_chk"), tab)
+        layout.addWidget(self.rotateSecretCheck)
+        rotate_desc = CaptionLabel(t("sec.rotate_secret_desc"), tab)
+        rotate_desc.setWordWrap(True)
+        layout.addWidget(rotate_desc)
+
         self.applyCredBtn = PrimaryPushButton(
             FluentIcon.CERTIFICATE, t("sec.apply_cred_btn"), tab
         )
         layout.addWidget(self.applyCredBtn)
-        note_lbl = CaptionLabel(t("sec.envelope_note"), tab)
-        note_lbl.setWordWrap(True)
-        layout.addWidget(note_lbl)
         layout.addStretch(1)
 
-        self.authCombo.currentIndexChanged.connect(self._sync_cred_inputs)
+        scroll.setWidget(tab)
+
+        self.pwdActionCheck.stateChanged.connect(self._on_pwd_action_toggled)
+        self.kfActionCheck.stateChanged.connect(self._on_kf_action_toggled)
+        self.deletePwdBtn.clicked.connect(self._toggle_delete_pwd)
+        self.deleteKfBtn.clicked.connect(self._toggle_delete_kf)
+        self.oldPwdEdit.textChanged.connect(self._on_old_pwd_changed)
         self.kfBrowseBtn.clicked.connect(self._browse_keyfile)
         self.kfGenBtn.clicked.connect(self._create_keyfile)
+        self.rotateSecretCheck.stateChanged.connect(self._sync_cred_inputs)
         self.applyCredBtn.clicked.connect(self._apply_primary_credentials)
+
         self._sync_cred_inputs()
-        self._add_tab("credentials", t("sec.tab.credentials"), tab)
+        self._add_tab("credentials", t("sec.tab.credentials"), scroll)
 
     def _build_recovery_tab(self) -> None:
         tab = QWidget(self)
@@ -223,13 +284,11 @@ class SecuritySettingsDialog(MessageBoxBase):
         lock_row.addWidget(self.autoLockSpin)
         layout.addLayout(lock_row)
 
-        clip_row = QHBoxLayout()
-        clip_row.addWidget(BodyLabel(t("sec.clip_clear_label"), tab), 1)
+        # Hidden clipboard timeout setting preserved in AppSettings (300s default) for future display
         self.clipClearSpin = SpinBox(tab)
         self.clipClearSpin.setRange(0, 600)
         self.clipClearSpin.setValue(self._settings.settings.clipboard_clear_seconds)
-        clip_row.addWidget(self.clipClearSpin)
-        layout.addLayout(clip_row)
+        self.clipClearSpin.hide()
 
         bak_row = QHBoxLayout()
         bak_row.addWidget(BodyLabel(t("sec.backup_label"), tab), 1)
@@ -248,10 +307,138 @@ class SecuritySettingsDialog(MessageBoxBase):
                 return label
         return mode.value
 
+    def _current_auth_flags(self) -> tuple[AuthMode, bool, bool]:
+        mode = self._session.primary_slot.auth_mode if self._session.primary_slot else AuthMode.PASSWORD
+        has_pwd = mode in (AuthMode.PASSWORD, AuthMode.PASSWORD_AND_KEYFILE)
+        has_kf = mode in (AuthMode.KEYFILE, AuthMode.PASSWORD_AND_KEYFILE)
+        return mode, has_pwd, has_kf
+
+    def _on_pwd_action_toggled(self) -> None:
+        if self.pwdActionCheck.isChecked() and self._staged_delete_pwd:
+            self._staged_delete_pwd = False
+        self._sync_cred_inputs()
+
+    def _on_kf_action_toggled(self) -> None:
+        if self.kfActionCheck.isChecked() and self._staged_delete_kf:
+            self._staged_delete_kf = False
+        self._sync_cred_inputs()
+
+    def _toggle_delete_pwd(self) -> None:
+        _, has_pwd, has_kf = self._current_auth_flags()
+        if not has_pwd:
+            return
+        if not self._staged_delete_pwd:
+            eff_kf = has_kf and not self._staged_delete_kf
+            if not eff_kf:
+                InfoBar.warning(
+                    t("common.op_done"),
+                    t("sec.cred_need_one_msg"),
+                    parent=self,
+                    position=InfoBarPosition.TOP,
+                )
+                return
+            self._staged_delete_pwd = True
+            self.pwdActionCheck.blockSignals(True)
+            self.pwdActionCheck.setChecked(False)
+            self.pwdActionCheck.blockSignals(False)
+        else:
+            self._staged_delete_pwd = False
+        self._sync_cred_inputs()
+
+    def _toggle_delete_kf(self) -> None:
+        _, has_pwd, has_kf = self._current_auth_flags()
+        if not has_kf:
+            return
+        if not self._staged_delete_kf:
+            eff_pwd = has_pwd and not self._staged_delete_pwd
+            if not eff_pwd:
+                InfoBar.warning(
+                    t("common.op_done"),
+                    t("sec.cred_need_one_msg"),
+                    parent=self,
+                    position=InfoBarPosition.TOP,
+                )
+                return
+            self._staged_delete_kf = True
+            self.kfActionCheck.blockSignals(True)
+            self.kfActionCheck.setChecked(False)
+            self.kfActionCheck.blockSignals(False)
+        else:
+            self._staged_delete_kf = False
+        self._sync_cred_inputs()
+
+    def _on_old_pwd_changed(self) -> None:
+        text = self.oldPwdEdit.text()
+        if not text:
+            self.oldPwdStatusLabel.clear()
+            self.oldPwdStatusLabel.hide()
+            return
+        if not self._session.has_session_password_verifier:
+            self.oldPwdStatusLabel.hide()
+            return
+        ok = self._session.verify_password(text)
+        dark = isDarkTheme()
+        if ok:
+            self.oldPwdStatusLabel.setText(t("sec.old_pwd_ok"))
+            self.oldPwdStatusLabel.setStyleSheet(
+                f"color: {'#34D399' if dark else '#15803D'}; font-weight: 600;"
+            )
+        else:
+            self.oldPwdStatusLabel.setText(t("sec.old_pwd_bad"))
+            self.oldPwdStatusLabel.setStyleSheet(
+                f"color: {'#F87171' if dark else '#DC2626'}; font-weight: 600;"
+            )
+        self.oldPwdStatusLabel.show()
+
     def _sync_cred_inputs(self) -> None:
-        mode = AuthMode(str(self.authCombo.currentData() or AuthMode.PASSWORD.value))
-        self.pwdSection.setVisible(mode in (AuthMode.PASSWORD, AuthMode.PASSWORD_AND_KEYFILE))
-        self.kfSection.setVisible(mode in (AuthMode.KEYFILE, AuthMode.PASSWORD_AND_KEYFILE))
+        mode, has_pwd, has_kf = self._current_auth_flags()
+        self.currentAuthLabel.setText(t("sec.current_auth_line", mode=self._auth_mode_label(mode)))
+
+        eff_pwd = has_pwd and not self._staged_delete_pwd
+        eff_kf = has_kf and not self._staged_delete_kf
+
+        self.pwdActionCheck.setText(t("sec.pwd_update") if eff_pwd else t("sec.pwd_add"))
+        self.kfActionCheck.setText(t("sec.kf_update") if eff_kf else t("sec.kf_add"))
+
+        self.deletePwdBtn.setText(t("sec.undo_delete") if self._staged_delete_pwd else t("common.delete"))
+        self.deleteKfBtn.setText(t("sec.undo_delete") if self._staged_delete_kf else t("common.delete"))
+
+        can_delete_pwd = has_pwd and (eff_kf or self._staged_delete_pwd)
+        can_delete_kf = has_kf and (eff_pwd or self._staged_delete_kf)
+        self.deletePwdBtn.setEnabled(can_delete_pwd)
+        self.deleteKfBtn.setEnabled(can_delete_kf)
+        self.deletePwdBtn.setToolTip("" if (can_delete_pwd or not has_pwd) else t("sec.last_cred_tip"))
+        self.deleteKfBtn.setToolTip("" if (can_delete_kf or not has_kf) else t("sec.last_cred_tip"))
+
+        staged_parts: list[str] = []
+        if self._staged_delete_pwd:
+            staged_parts.append(t("sec.staged_del_pwd"))
+        if self._staged_delete_kf:
+            staged_parts.append(t("sec.staged_del_kf"))
+        if staged_parts:
+            self.stagedDeleteLabel.setText(t("sec.staged_delete_note", items="、".join(staged_parts)))
+            self.stagedDeleteLabel.show()
+        else:
+            self.stagedDeleteLabel.clear()
+            self.stagedDeleteLabel.hide()
+
+        any_change = (
+            self.pwdActionCheck.isChecked()
+            or self.kfActionCheck.isChecked()
+            or self._staged_delete_pwd
+            or self._staged_delete_kf
+            or self.rotateSecretCheck.isChecked()
+        )
+        need_old_pwd = (
+            has_pwd
+            and any_change
+            and self._session.has_session_password_verifier
+        )
+        self.oldPwdSection.setVisible(need_old_pwd)
+        if not need_old_pwd:
+            self.oldPwdStatusLabel.hide()
+        self.pwdSection.setVisible(self.pwdActionCheck.isChecked())
+        self.kfSection.setVisible(self.kfActionCheck.isChecked())
 
     def _browse_keyfile(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -274,68 +461,191 @@ class SecuritySettingsDialog(MessageBoxBase):
         InfoBar.success(t("rec.kf_created_title"), path, parent=self, position=InfoBarPosition.TOP)
 
     def _apply_primary_credentials(self) -> None:
-        mode = AuthMode(str(self.authCombo.currentData() or AuthMode.PASSWORD.value))
-        pwd = self.newPwdEdit.text()
-        confirm = self.confirmPwdEdit.text()
-        kf_text = self.kfPathEdit.text().strip()
+        _, cur_has_pwd, cur_has_kf = self._current_auth_flags()
+        pwd_edit_checked = self.pwdActionCheck.isChecked()
+        kf_edit_checked = self.kfActionCheck.isChecked()
+        rotate_secret = self.rotateSecretCheck.isChecked()
 
-        if mode in (AuthMode.PASSWORD, AuthMode.PASSWORD_AND_KEYFILE):
-            if not pwd:
+        if not (
+            pwd_edit_checked
+            or kf_edit_checked
+            or self._staged_delete_pwd
+            or self._staged_delete_kf
+            or rotate_secret
+        ):
+            InfoBar.warning(
+                t("common.op_done"),
+                t("sec.cred_no_change_msg"),
+                parent=self,
+                position=InfoBarPosition.TOP,
+            )
+            return
+
+        final_has_pwd = (cur_has_pwd and not self._staged_delete_pwd) or pwd_edit_checked
+        final_has_kf = (cur_has_kf and not self._staged_delete_kf) or kf_edit_checked
+
+        if not final_has_pwd and not final_has_kf:
+            InfoBar.warning(
+                t("common.op_done"),
+                t("sec.cred_need_one_msg"),
+                parent=self,
+                position=InfoBarPosition.TOP,
+            )
+            return
+
+        if cur_has_pwd and self._session.has_session_password_verifier:
+            old_pwd = self.oldPwdEdit.text()
+            if not self._session.verify_password(old_pwd):
+                self._on_old_pwd_changed()
                 InfoBar.warning(
-                    t("unlock.create_pwd_empty_title"),
-                    t("sec.cred_pwd_empty"),
+                    t("sec.old_pwd_bad_title"),
+                    t("sec.old_pwd_req_msg"),
                     parent=self,
                     position=InfoBarPosition.TOP,
                 )
                 return
-            if pwd != confirm:
-                InfoBar.warning(
-                    t("sec.cred_mismatch_title"),
-                    t("sec.cred_mismatch_msg"),
-                    parent=self,
-                    position=InfoBarPosition.TOP,
-                )
-                return
+        else:
+            old_pwd = self.oldPwdEdit.text()
+
+        effective_pwd: str | None = None
+        if final_has_pwd:
+            if pwd_edit_checked:
+                pwd = self.newPwdEdit.text()
+                confirm = self.confirmPwdEdit.text()
+                if not pwd:
+                    InfoBar.warning(
+                        t("unlock.create_pwd_empty_title"),
+                        t("sec.cred_pwd_empty"),
+                        parent=self,
+                        position=InfoBarPosition.TOP,
+                    )
+                    return
+                if pwd != confirm:
+                    InfoBar.warning(
+                        t("sec.cred_mismatch_title"),
+                        t("sec.cred_mismatch_msg"),
+                        parent=self,
+                        position=InfoBarPosition.TOP,
+                    )
+                    return
+                effective_pwd = pwd
+            else:
+                if not old_pwd:
+                    InfoBar.warning(
+                        t("sec.old_pwd_bad_title"),
+                        t("sec.old_pwd_req_msg"),
+                        parent=self,
+                        position=InfoBarPosition.TOP,
+                    )
+                    return
+                effective_pwd = old_pwd
 
         kf_path: Path | None = None
-        if mode in (AuthMode.KEYFILE, AuthMode.PASSWORD_AND_KEYFILE):
-            if not kf_text or not Path(kf_text).is_file():
-                InfoBar.warning(
-                    t("rec.kf_invalid_title"),
-                    t("sec.cred_kf_msg"),
-                    parent=self,
-                    position=InfoBarPosition.TOP,
-                )
-                return
-            kf_path = Path(kf_text)
+        kf_hash: bytes | None = None
+        if final_has_kf:
+            if kf_edit_checked:
+                kf_text = self.kfPathEdit.text().strip()
+                if not kf_text or not Path(kf_text).is_file():
+                    InfoBar.warning(
+                        t("rec.kf_invalid_title"),
+                        t("sec.cred_kf_msg"),
+                        parent=self,
+                        position=InfoBarPosition.TOP,
+                    )
+                    return
+                kf_path = Path(kf_text)
+            else:
+                kf_hash = self._session.session_keyfile_hash
+                if kf_hash is None:
+                    InfoBar.warning(
+                        t("rec.kf_invalid_title"),
+                        t("sec.cred_kf_reselect_msg"),
+                        parent=self,
+                        position=InfoBarPosition.TOP,
+                    )
+                    return
+
+        if final_has_pwd and final_has_kf:
+            new_mode = AuthMode.PASSWORD_AND_KEYFILE
+        elif final_has_pwd:
+            new_mode = AuthMode.PASSWORD
+        else:
+            new_mode = AuthMode.KEYFILE
 
         creds = Credentials(
-            auth_mode=mode,
-            password=pwd if mode in (AuthMode.PASSWORD, AuthMode.PASSWORD_AND_KEYFILE) else None,
+            auth_mode=new_mode,
+            password=effective_pwd,
             keyfile_path=kf_path,
+            keyfile_hash=kf_hash,
         )
-        new_primary = wrap_dek(
-            self._session.dek,
-            self._session.vault.vault_id,
-            creds,
-            SlotType.PRIMARY,
-            kdf=self._session.kdf_params,
-        )
-        slots = [new_primary]
-        if self._session.recovery_slot is not None:
-            slots.append(self._session.recovery_slot)
-        update_vault_slots(
-            self._session,
-            slots,
-            create_backup=self._settings.settings.backup_on_save,
-        )
+        effective_kdf = KdfParams()
+
+        if rotate_secret:
+            new_rec_key: str | None = None
+            if self._session.has_recovery_slot:
+                new_rec_key = generate_recovery_key()
+                dlg = RecoveryKeyDisplayDialog(
+                    self,
+                    vault_name=self._session.vault.name,
+                    vault_id=self._session.vault.vault_id,
+                    recovery_key=new_rec_key,
+                    created_at=self._session.vault.updated_at,
+                )
+                if not dlg.exec():
+                    return
+            rotate_dek_and_save(
+                self._session,
+                creds,
+                new_recovery_key=new_rec_key,
+                create_backup=self._settings.settings.backup_on_save,
+                kdf_params=effective_kdf,
+            )
+            self._refresh_recovery_status()
+            success_msg = t("sec.cred_rotated_msg")
+        else:
+            new_primary = wrap_dek(
+                self._session.dek,
+                self._session.vault.vault_id,
+                creds,
+                SlotType.PRIMARY,
+                kdf=effective_kdf,
+            )
+            slots = [new_primary]
+            if self._session.recovery_slot is not None:
+                slots.append(self._session.recovery_slot)
+            self._session.kdf_params = effective_kdf
+            update_vault_slots(
+                self._session,
+                slots,
+                create_backup=self._settings.settings.backup_on_save,
+            )
+            self._session.set_session_auth_material(creds)
+            success_msg = t("sec.cred_updated_msg")
+
+        self._staged_delete_pwd = False
+        self._staged_delete_kf = False
+        self.pwdActionCheck.blockSignals(True)
+        self.kfActionCheck.blockSignals(True)
+        self.rotateSecretCheck.blockSignals(True)
+        self.pwdActionCheck.setChecked(False)
+        self.kfActionCheck.setChecked(False)
+        self.rotateSecretCheck.setChecked(False)
+        self.pwdActionCheck.blockSignals(False)
+        self.kfActionCheck.blockSignals(False)
+        self.rotateSecretCheck.blockSignals(False)
+
+        self.oldPwdEdit.clear()
         self.newPwdEdit.clear()
         self.confirmPwdEdit.clear()
+        self.kfPathEdit.clear()
+        self._sync_cred_inputs()
+
         InfoBar.success(
             t("sec.cred_updated_title"),
-            t("sec.cred_updated_msg"),
+            success_msg,
             parent=self,
             position=InfoBarPosition.TOP,
+            duration=3500,
         )
 
     def _refresh_recovery_status(self) -> None:
@@ -366,7 +676,7 @@ class SecuritySettingsDialog(MessageBoxBase):
             self._session.vault.vault_id,
             rec_creds,
             SlotType.RECOVERY,
-            kdf=self._session.kdf_params,
+            kdf=KdfParams(),
         )
         slots = [s for s in self._session.key_slots if s.slot_type != SlotType.RECOVERY]
         slots.append(rec_slot)

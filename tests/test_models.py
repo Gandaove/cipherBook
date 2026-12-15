@@ -71,15 +71,20 @@ def test_recursive_import_and_non_colliding_export(tmp_path: Path) -> None:
     vault = Vault.new("Files")
     vault.add_child(vault.root.id, imported_group)
 
-    # Add a field inside imported_group to verify _fields.txt export
-    vault.add_child(imported_group.id, VaultNode.make_field("备注", "测试说明", FieldKind.TEXT))
+    # Add a field inside imported_group to verify cipherBook_field_out.txt export
+    fld = VaultNode.make_field("备注", "测试说明", FieldKind.TEXT)
+    vault.add_child(imported_group.id, fld)
 
     out_dir = tmp_path / "exported"
     export_node_to_dir(imported_group, out_dir)
 
     assert (out_dir / "source_tree" / "sub_a" / "secret.txt").read_bytes() == b"payload-A"
     assert (out_dir / "source_tree" / "sub_b" / "secret.txt").read_bytes() == b"payload-B"
-    assert (out_dir / "source_tree" / "_fields.txt").is_file()
+    assert (out_dir / "source_tree" / "cipherBook_field_out.txt").is_file()
+
+    single_out = tmp_path / "single_field_export"
+    export_node_to_dir(fld, single_out)
+    assert (single_out / "cipherBook_field_out.txt").is_file()
 
 
 def test_template_and_full_tree_search() -> None:

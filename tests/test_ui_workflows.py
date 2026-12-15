@@ -10,7 +10,18 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, Qt, QUrl
-from PySide6.QtGui import QColor, QDrag, QDragEnterEvent, QDragMoveEvent, QDropEvent, QEnterEvent, QFont, QMouseEvent, QPalette
+from PySide6.QtGui import (
+    QColor,
+    QDrag,
+    QDragEnterEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QEnterEvent,
+    QFont,
+    QKeyEvent,
+    QMouseEvent,
+    QPalette,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -34,9 +45,12 @@ from cipherbook.core.container import open_vault_file, render_recovery_card_text
 from cipherbook.core.crypto import AuthMode, Credentials, KdfParams, generate_keyfile
 from cipherbook.core.i18n import get_language, set_language
 from cipherbook.core.models import FieldKind, NodeType, VaultNode, create_template_group
-from cipherbook.services.clipboard import SecureClipboard
+from cipherbook.services.clipboard import (
+    WINDOWS_CLIPBOARD_EXCLUSION_FORMATS,
+    SecureClipboard,
+)
 from cipherbook.services.os_drop_target import DropTargetResult
-from cipherbook.services.settings import SettingsManager
+from cipherbook.services.settings import AppSettings, SettingsManager
 from cipherbook.ui.detail_panel import FIELD_REORDER_MIME, _DraggableFieldCard, _FieldDragHandle
 from cipherbook.ui.dialogs.help_dialog import HelpDialog
 from cipherbook.ui.dialogs.node_dialogs import FieldEditDialog, _FastDialogBase
@@ -2150,3 +2164,316 @@ def test_split_help_dialogs_unlock_and_workspace_modes(
     window.unlockView._open_help()
     window.workspaceView._open_help()
     assert opened_modes == ["unlock", "workspace"]
+
+
+def test_clipboard_paste_once_exclusion_5min_default_and_ctrl_c_interception(
+    window: MainWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Default secret clipboard timeout is 5 minutes (300s)
+    assert AppSettings().clipboard_clear_seconds == 300
+    assert window._settings.settings.clipboard_clear_seconds == 300
+
+    # Copy sets plaintext and all 3 Windows history/cloud exclusion markers
+    cb = window._clipboard
+    cb.copy_text("VaultSecret!77", is_secret=True, clear_after_seconds=300)
+    mime = qapp.clipboard().mimeData()
+    assert mime is not None
+    assert qapp.clipboard().text() == "VaultSecret!77"
+    for fmt in WINDOWS_CLIPBOARD_EXCLUSION_FORMATS:
+        assert mime.hasFormat(fmt)
+        assert bytes(mime.data(fmt)) == b"\x00\x00\x00\x00"
+
+    # Paste consumption immediately schedules clearing clipboard
+    cb.notify_paste_consumed(delay_ms=15)
+    qapp.processEvents()
+    import time as _time
+
+    deadline = _time.monotonic() + 0.5
+    while qapp.clipboard().text() and _time.monotonic() < deadline:
+        qapp.processEvents()
+        _time.sleep(0.01)
+    assert qapp.clipboard().text() == ""
+
+    # Unlock vault with a SECRET field and verify manual Ctrl+C on secret widget goes through SecureClipboard
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", lambda self: 1)
+    vault_path = tmp_path / "clip_ctrl_c.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("ClipPass!1")
+    uv.createConfirmEdit.setText("ClipPass!1")
+    uv.enableRecoveryCheck.setChecked(False)
+    uv._create_vault()
+
+    session = window._session
+    assert session is not None
+    sec_field = VaultNode.make_field("APIKey", "ManualCopySecret#88", FieldKind.SECRET)
+    plain_field = VaultNode.make_field("Note", "PlainPublicValue", FieldKind.TEXT)
+    session.vault.add_child(session.vault.root.id, sec_field)
+    session.vault.add_child(session.vault.root.id, plain_field)
+    window.workspaceView.detailPanel.invalidate_cache()
+    window.workspaceView.detailPanel.show_node(session.vault.root.id)
+
+    # Reveal secret row label, select plaintext, and trigger Ctrl+C
+    secret_lbl = next(
+        lbl
+        for lbl in window.workspaceView.detailPanel.findChildren(QLabel)
+        if bool(lbl.property("cipherbook_secret_copy"))
+    )
+    toggles = window.workspaceView.detailPanel.findChildren(ToggleToolButton)
+    assert toggles
+    toggles[0].setChecked(True)
+    qapp.processEvents()
+    assert secret_lbl.text() == "ManualCopySecret#88"
+
+    secret_lbl.setSelection(0, len("ManualCopySecret#88"))
+    ctrl_c = QKeyEvent(
+        QEvent.Type.KeyPress,
+        Qt.Key.Key_C,
+        Qt.KeyboardModifier.ControlModifier,
+    )
+    assert cb.eventFilter(secret_lbl, ctrl_c) is True
+    assert qapp.clipboard().text() == "ManualCopySecret#88"
+    mime2 = qapp.clipboard().mimeData()
+    assert mime2 is not None
+    for fmt in WINDOWS_CLIPBOARD_EXCLUSION_FORMATS:
+        assert mime2.hasFormat(fmt)
+
+    # PasswordGeneratorDialog & RecoveryKeyDisplayDialog badges are also tagged
+    pgen = PasswordGeneratorDialog(window)
+    assert bool(pgen.outputLabel.property("cipherbook_secret_copy")) is True
+    pgen.close()
+
+    rec_disp = RecoveryKeyDisplayDialog(
+        window,
+        vault_name="V",
+        vault_id="id",
+        recovery_key="AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH",
+        created_at="2026-12-15 12:00:00",
+    )
+    assert bool(rec_disp.keyBadge.property("cipherbook_secret_copy")) is True
+    rec_disp.close()
+
+
+def test_credential_warning_banners_field_export_name_and_redesigned_security_dialog(
+    window: MainWindow,
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_rec: list[str] = []
+
+    def _capture_rec(self) -> int:
+        captured_rec.append(self._recovery_key)
+        return 1
+
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", _capture_rec)
+
+    # 1. Red credential warning banner on UnlockView (both tabs) & HelpDialog (both modes)
+    set_language("zh")
+    window.unlockView.retranslate_ui()
+    assert "无法复原" in window.unlockView.credentialWarningLabel.text()
+    help_u = HelpDialog(window, mode="unlock")
+    help_w = HelpDialog(window, mode="workspace")
+    assert "无法复原" in help_u.credentialWarningLabel.text()
+    assert "无法复原" in help_w.credentialWarningLabel.text()
+    help_u.close()
+    help_w.close()
+
+    # 2. Create password + recovery vault
+    vault_path = tmp_path / "sec_redesign.cbk"
+    uv = window.unlockView
+    uv.pivot.setCurrentItem("create")
+    uv.stack.setCurrentIndex(1)
+    uv.createPathEdit.setText(str(vault_path))
+    uv.createPwdEdit.setText("InitPass!123")
+    uv.createConfirmEdit.setText("InitPass!123")
+    uv.enableRecoveryCheck.setChecked(True)
+    uv._create_vault()
+    assert len(captured_rec) == 1
+    rec_1 = captured_rec[0]
+
+    session = window._session
+    assert session is not None
+
+    # Verify group text export uses cipherBook_field_out.txt
+    grp = VaultNode.make_group("ExportFolder")
+    grp.children.append(VaultNode.make_field("User", "alice", FieldKind.TEXT))
+    session.vault.add_child(session.vault.root.id, grp)
+    out_root = tmp_path / "drag_out"
+    out_root.mkdir()
+    assert window.workspaceView.detailPanel.export_group_to_directory(grp, out_root) is True
+    assert (out_root / "ExportFolder" / "cipherBook_field_out.txt").is_file()
+
+    # 3. Inspect SecuritySettingsDialog redesigned Credentials, Recovery, and Client tabs
+    sec_dlg = SecuritySettingsDialog(window, session, window._settings)
+
+    # Client tab hides clipboard clear SpinBox while preserving value
+    assert sec_dlg.clipClearSpin.isHidden() is True
+    assert sec_dlg.clipClearSpin.value() == 300
+
+    # Recovery tab uses plain user-friendly text & renamed rotate button
+    assert "DEK" not in sec_dlg.recStatusLabel.text()
+    assert sec_dlg.rotateRecBtn.text() == "轮换恢复码并使旧码作废"
+
+    # Primary credentials tab: PASSWORD mode -> "更新主密码" & "添加密钥文件", Delete blocked on last factor
+    assert sec_dlg.pwdActionCheck.text() == "更新主密码"
+    assert sec_dlg.kfActionCheck.text() == "添加密钥文件"
+    assert sec_dlg.deletePwdBtn.isEnabled() is False
+    assert sec_dlg.deleteKfBtn.isEnabled() is False
+
+    # Add Keyfile while keeping Password + live old password check
+    kf_path = tmp_path / "added.cbkey"
+    generate_keyfile(kf_path)
+    sec_dlg.kfActionCheck.setChecked(True)
+    assert sec_dlg.oldPwdSection.isHidden() is False
+    sec_dlg.oldPwdEdit.setText("wrong")
+    assert "不正确" in sec_dlg.oldPwdStatusLabel.text()
+    sec_dlg.oldPwdEdit.setText("InitPass!123")
+    assert "正确" in sec_dlg.oldPwdStatusLabel.text()
+    sec_dlg.kfPathEdit.setText(str(kf_path))
+    sec_dlg._apply_primary_credentials()
+
+    assert session.primary_slot is not None
+    assert session.primary_slot.auth_mode == AuthMode.PASSWORD_AND_KEYFILE
+    # Both rows now automatically display "更新..." and allow deleting one factor
+    assert sec_dlg.pwdActionCheck.text() == "更新主密码"
+    assert sec_dlg.kfActionCheck.text() == "更新密钥文件"
+    assert sec_dlg.deletePwdBtn.isEnabled() is True
+    assert sec_dlg.deleteKfBtn.isEnabled() is True
+
+    # Staged Delete Password updates UI immediately ("添加主密码") WITHOUT modifying vault until Apply
+    sec_dlg._toggle_delete_pwd()
+    assert sec_dlg._staged_delete_pwd is True
+    assert sec_dlg.pwdActionCheck.text() == "添加主密码"
+    assert sec_dlg.deleteKfBtn.isEnabled() is False  # Cannot delete the last remaining credential
+    assert session.primary_slot.auth_mode == AuthMode.PASSWORD_AND_KEYFILE
+
+    # Provide verified old password + check "更新秘密因子" (DEK rotation) and Apply
+    sec_dlg.oldPwdEdit.setText("InitPass!123")
+    sec_dlg.rotateSecretCheck.setChecked(True)
+    sec_dlg._apply_primary_credentials()
+
+    # After applying: Vault switched to KEYFILE only, DEK rotated, AND new recovery key issued
+    assert session.primary_slot.auth_mode == AuthMode.KEYFILE
+    assert len(captured_rec) == 2
+    rec_2 = captured_rec[1]
+    assert rec_2 != rec_1
+    assert sec_dlg.pwdActionCheck.text() == "添加主密码"
+    assert sec_dlg.kfActionCheck.text() == "更新密钥文件"
+    assert sec_dlg.deleteKfBtn.isEnabled() is False
+    sec_dlg.close()
+
+    # Old password+keyfile & old recovery key fail; keyfile-only & new recovery key work
+    window._lock_vault()
+    s_new = open_vault_file(vault_path, Credentials(auth_mode=AuthMode.KEYFILE, keyfile_path=kf_path))
+    s_new.lock()
+    from cipherbook.core.container import open_vault_with_recovery
+    from cipherbook.core.exceptions import AuthenticationError
+
+    with pytest.raises(AuthenticationError):
+        open_vault_with_recovery(vault_path, rec_1)
+    s_rec = open_vault_with_recovery(vault_path, rec_2)
+    s_rec.lock()
+
+
+def test_legacy_short_clipboard_timeout_migrated_to_5min(tmp_path: Path) -> None:
+    import json
+
+    cfg = tmp_path / "legacy_settings.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "theme": "light",
+                "language": "zh",
+                "auto_lock_minutes": 30,
+                "clipboard_clear_seconds": 15,
+                "backup_on_save": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    mgr = SettingsManager(cfg)
+    assert mgr.settings.clipboard_clear_seconds == 300
+    assert mgr.settings.auto_lock_minutes == 30
+    persisted = json.loads(cfg.read_text(encoding="utf-8"))
+    assert persisted["clipboard_clear_seconds"] == 300
+    assert persisted["settings_version"] == 2
+
+
+def test_unlock_and_recovery_error_messages_are_localized(
+    window: MainWindow,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from qfluentwidgets import InfoBar
+    from cipherbook.core.container import create_vault_file
+    from cipherbook.core.i18n import format_vault_error
+    from cipherbook.core.exceptions import AuthenticationError, InvalidVaultFormatError, VaultCorruptedError
+
+    monkeypatch.setattr(RecoveryKeyDisplayDialog, "exec", lambda self: 1)
+
+    vault_path = tmp_path / "err_loc.cbk"
+    kf_path = tmp_path / "good.cbkey"
+    bad_kf_path = tmp_path / "bad.cbkey"
+    generate_keyfile(kf_path)
+    generate_keyfile(bad_kf_path)
+    s, _ = create_vault_file(
+        vault_path,
+        "ErrLocVault",
+        Credentials(
+            auth_mode=AuthMode.PASSWORD_AND_KEYFILE,
+            password="CorrectPassword!1",
+            keyfile_path=kf_path,
+        ),
+        enable_recovery=True,
+        kdf_params=KdfParams(time_cost=1, memory_cost=8192, parallelism=1),
+    )
+    s.lock()
+
+    captured_errors: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        InfoBar,
+        "error",
+        classmethod(lambda cls, title, content, **kwargs: captured_errors.append((str(title), str(content)))),
+    )
+
+    set_language("zh")
+    assert "主密码或密钥文件不正确" in format_vault_error(AuthenticationError("Incorrect credentials or recovery key."))
+    assert "应急恢复码不正确" in format_vault_error(
+        AuthenticationError("Incorrect credentials or recovery key."), is_recovery=True
+    )
+    assert "损坏或被篡改" in format_vault_error(VaultCorruptedError("Vault payload authentication failed"))
+    assert "无效的 Cipher Book" in format_vault_error(InvalidVaultFormatError("Invalid file signature"))
+
+    # UI wrong password + wrong keyfile displays Chinese error, not raw English
+    uv = window.unlockView
+    uv.openPathEdit.setText(str(vault_path))
+    uv._inspect_current_path()
+    uv.openPwdEdit.setText("WrongPassword!")
+    uv.openKfEdit.setText(str(bad_kf_path))
+    uv._unlock_vault()
+    assert captured_errors
+    title, body = captured_errors[-1]
+    assert title == "解锁失败"
+    assert "主密码或密钥文件不正确" in body
+    assert "Incorrect credentials" not in body
+
+    # UI wrong recovery key displays Chinese error
+    rec_dlg = RecoveryUnlockDialog(window, vault_path)
+    rec_dlg.recKeyEdit.setText("AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH")
+    rec_dlg._verify_recovery_key()
+    title_r, body_r = captured_errors[-1]
+    assert title_r == "验证失败"
+    assert "应急恢复码不正确" in body_r
+    assert "Incorrect credentials" not in body_r
+    rec_dlg.close()
+
+    # English mode still yields clear English messages
+    set_language("en")
+    assert "Incorrect master password or keyfile" in format_vault_error(AuthenticationError("raw"))
+    set_language("zh")

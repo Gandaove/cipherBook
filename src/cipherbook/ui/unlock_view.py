@@ -10,6 +10,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QStackedWidget,
@@ -35,6 +36,7 @@ from qfluentwidgets import (
     StrongBodyLabel,
     TitleLabel,
     ToolButton,
+    setCustomStyleSheet,
 )
 
 from cipherbook.core.container import (
@@ -45,7 +47,7 @@ from cipherbook.core.container import (
 )
 from cipherbook.core.crypto import AuthMode, Credentials, generate_keyfile
 from cipherbook.core.exceptions import CipherBookError
-from cipherbook.core.i18n import t
+from cipherbook.core.i18n import format_vault_error, t
 from cipherbook.core.password_gen import evaluate_password_strength
 from cipherbook.services.settings import SettingsManager
 from cipherbook.ui.dialogs.help_dialog import HelpDialog
@@ -114,8 +116,31 @@ class UnlockView(QWidget):
         self.card.setMinimumWidth(500)
         self.card.setMaximumWidth(560)
         card_layout = QVBoxLayout(self.card)
-        card_layout.setContentsMargins(32, 28, 32, 28)
+        card_layout.setContentsMargins(32, 24, 32, 28)
         card_layout.setSpacing(14)
+
+        # Prominent red credential-safety banner visible at the very top of Open/Create views
+        self.credentialWarningBanner = QFrame(self.card)
+        self.credentialWarningBanner.setObjectName("CredentialWarningBanner")
+        warn_l = QHBoxLayout(self.credentialWarningBanner)
+        warn_l.setContentsMargins(12, 9, 12, 9)
+        self.credentialWarningLabel = QLabel(
+            t("common.credential_warning"), self.credentialWarningBanner
+        )
+        self.credentialWarningLabel.setObjectName("CredentialWarningLabel")
+        self.credentialWarningLabel.setWordWrap(True)
+        warn_l.addWidget(self.credentialWarningLabel)
+        setCustomStyleSheet(
+            self.credentialWarningBanner,
+            "QFrame#CredentialWarningBanner { background-color: #FEF2F2; border: 1px solid #FCA5A5; border-radius: 8px; }",
+            "QFrame#CredentialWarningBanner { background-color: #3B181C; border: 1px solid #991B1B; border-radius: 8px; }",
+        )
+        setCustomStyleSheet(
+            self.credentialWarningLabel,
+            "QLabel#CredentialWarningLabel { color: #DC2626; font-size: 13px; font-weight: 700; background: transparent; border: none; }",
+            "QLabel#CredentialWarningLabel { color: #FCA5A5; font-size: 13px; font-weight: 700; background: transparent; border: none; }",
+        )
+        card_layout.addWidget(self.credentialWarningBanner)
 
         # Logo & Title
         header_row = QHBoxLayout()
@@ -420,7 +445,10 @@ class UnlockView(QWidget):
         except CipherBookError as exc:
             self._sync_open_fields_for_header(None, None)
             InfoBar.warning(
-                t("unlock.inspect_fail"), str(exc), parent=self, position=InfoBarPosition.TOP
+                t("unlock.inspect_fail"),
+                format_vault_error(exc),
+                parent=self,
+                position=InfoBarPosition.TOP,
             )
             return
         self._sync_open_fields_for_header(header, path.resolve())
@@ -529,18 +557,24 @@ class UnlockView(QWidget):
                 keyfile_path=kf_path,
             )
             session = open_vault_file(path, creds)
-        except CipherBookError as exc:
+        except (CipherBookError, FileNotFoundError) as exc:
             self._failed_attempts += 1
             if self._failed_attempts >= 5:
                 delay = min(30.0, float(2 ** (self._failed_attempts - 5)))
                 self._cooldown_until = time.monotonic() + delay
             InfoBar.error(
-                t("unlock.fail_title"), str(exc), parent=self, position=InfoBarPosition.TOP
+                t("unlock.fail_title"),
+                format_vault_error(exc),
+                parent=self,
+                position=InfoBarPosition.TOP,
             )
             return
         except Exception as exc:
             InfoBar.error(
-                t("common.unknown_error"), str(exc), parent=self, position=InfoBarPosition.TOP
+                t("common.unknown_error"),
+                format_vault_error(exc),
+                parent=self,
+                position=InfoBarPosition.TOP,
             )
             return
 
@@ -704,7 +738,10 @@ class UnlockView(QWidget):
             )
         except Exception as exc:
             InfoBar.error(
-                t("unlock.create_fail_title"), str(exc), parent=self, position=InfoBarPosition.TOP
+                t("unlock.create_fail_title"),
+                format_vault_error(exc),
+                parent=self,
+                position=InfoBarPosition.TOP,
             )
             return
 
@@ -727,6 +764,7 @@ class UnlockView(QWidget):
         self.langBtn.setToolTip(t("common.lang_toggle_tip"))
         self.helpBtn.setToolTip(t("common.help_tip"))
         self.themeBtn.setToolTip(t("common.theme_toggle_tip"))
+        self.credentialWarningLabel.setText(t("common.credential_warning"))
         self.subtitleLabel.setText(t("unlock.subtitle"))
         self.pivot.widget("open").setText(t("unlock.tab.open"))
         self.pivot.widget("create").setText(t("unlock.tab.create"))

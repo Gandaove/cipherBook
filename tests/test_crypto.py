@@ -17,6 +17,7 @@ from cipherbook.core.crypto import (
     generate_dek,
     generate_keyfile,
     generate_recovery_key,
+    hash_keyfile,
     is_valid_recovery_key,
     normalize_recovery_key,
     unwrap_dek,
@@ -114,3 +115,35 @@ def test_payload_and_header_mac_tamper_detection() -> None:
     tampered_header = dict(header)
     tampered_header["vault_name"] = "Evil"
     assert not verify_header_mac(dek, tampered_header)
+
+
+def test_argon2id_default_128m_and_keyfile_hash_credentials() -> None:
+    params = KdfParams()
+    assert params.name == "argon2id"
+    assert params.memory_cost == 131072  # 128 MiB
+
+    raw_kf = b"raw-keyfile-payload-123"
+    kf_digest = hash_keyfile(raw_kf)
+    dek = generate_dek()
+
+    slot = wrap_dek(
+        dek,
+        "vault-kf-hash",
+        Credentials(
+            auth_mode=AuthMode.PASSWORD_AND_KEYFILE,
+            password="pw123",
+            keyfile_hash=kf_digest,
+        ),
+        SlotType.PRIMARY,
+        kdf=FAST_KDF,
+    )
+    unwrapped = unwrap_dek(
+        slot,
+        "vault-kf-hash",
+        Credentials(
+            auth_mode=AuthMode.PASSWORD_AND_KEYFILE,
+            password="pw123",
+            keyfile_bytes=raw_kf,
+        ),
+    )
+    assert bytes(unwrapped) == bytes(dek)

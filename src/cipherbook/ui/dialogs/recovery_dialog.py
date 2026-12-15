@@ -39,14 +39,20 @@ from cipherbook.core.container import (
 from cipherbook.core.crypto import (
     AuthMode,
     Credentials,
+    KdfParams,
     SlotType,
     generate_keyfile,
     is_valid_recovery_key,
     wrap_dek,
 )
 from cipherbook.core.exceptions import CipherBookError
-from cipherbook.core.i18n import t
-from cipherbook.services.clipboard import SecureClipboard
+from cipherbook.core.i18n import format_vault_error, t
+from cipherbook.services.clipboard import (
+    DEFAULT_SECRET_CLIPBOARD_SECONDS,
+    SecureClipboard,
+    get_shared_clipboard,
+    mark_widget_secret_copy,
+)
 from cipherbook.ui.widgets import TogglePasswordLineEdit
 
 
@@ -88,6 +94,7 @@ class RecoveryKeyDisplayDialog(MessageBoxBase):
         self.keyBadge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.keyBadge.setWordWrap(True)
         self.keyBadge.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        mark_widget_secret_copy(self.keyBadge)
         self.viewLayout.addWidget(self.keyBadge)
 
         btn_row = QHBoxLayout()
@@ -113,9 +120,17 @@ class RecoveryKeyDisplayDialog(MessageBoxBase):
     def _copy_key(self) -> None:
         app = QApplication.instance()
         if app is not None:
-            owner = self.window() if self.window() is not None else app
-            clip = SecureClipboard(owner)
-            clip.copy_text(self._recovery_key, is_secret=True, clear_after_seconds=30)
+            clip = get_shared_clipboard(self)
+            secs = getattr(
+                getattr(getattr(clip.parent(), "_settings", None), "settings", None),
+                "clipboard_clear_seconds",
+                DEFAULT_SECRET_CLIPBOARD_SECONDS,
+            )
+            clip.copy_text(
+                self._recovery_key,
+                is_secret=True,
+                clear_after_seconds=secs,
+            )
             InfoBar.success(
                 title=t("common.copied_title"),
                 content=t("rec.copied_msg"),
@@ -304,12 +319,18 @@ class RecoveryUnlockDialog(MessageBoxBase):
             self.recovered_session = open_vault_with_recovery(self._vault_path, raw_key)
         except CipherBookError as exc:
             InfoBar.error(
-                t("rec.verify_fail_title"), str(exc), parent=self, position=InfoBarPosition.TOP
+                t("rec.verify_fail_title"),
+                format_vault_error(exc, is_recovery=True),
+                parent=self,
+                position=InfoBarPosition.TOP,
             )
             return
         except Exception as exc:
             InfoBar.error(
-                t("rec.read_fail_title"), str(exc), parent=self, position=InfoBarPosition.TOP
+                t("rec.read_fail_title"),
+                format_vault_error(exc, is_recovery=True),
+                parent=self,
+                position=InfoBarPosition.TOP,
             )
             return
 
@@ -361,6 +382,7 @@ class RecoveryUnlockDialog(MessageBoxBase):
                 return False
             kf_path = Path(kf_text)
 
+        effective_kdf = KdfParams()
         creds = Credentials(
             auth_mode=mode,
             password=pwd if mode in (AuthMode.PASSWORD, AuthMode.PASSWORD_AND_KEYFILE) else None,
@@ -371,13 +393,15 @@ class RecoveryUnlockDialog(MessageBoxBase):
             self.recovered_session.vault.vault_id,
             creds,
             SlotType.PRIMARY,
-            kdf=self.recovered_session.kdf_params,
+            kdf=effective_kdf,
         )
         updated_slots = [new_primary]
         if self.recovered_session.recovery_slot is not None:
             updated_slots.append(self.recovered_session.recovery_slot)
 
+        self.recovered_session.kdf_params = effective_kdf
         update_vault_slots(self.recovered_session, updated_slots, create_backup=True)
+        self.recovered_session.set_session_auth_material(creds)
         return True
 
     def reject(self) -> None:

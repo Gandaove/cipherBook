@@ -12,6 +12,7 @@ from qfluentwidgets import (
     StrongBodyLabel,
     SubtitleLabel,
     isDarkTheme,
+    setCustomStyleSheet,
 )
 
 from cipherbook.core.i18n import t
@@ -194,6 +195,29 @@ class HelpDialog(MessageBoxBase):
 
         self.titleLabel = SubtitleLabel(t(f"{prefix}.title"), self)
         self.viewLayout.addWidget(self.titleLabel)
+
+        # Prominent red credential-safety warning at top of Help dialog
+        self.credentialWarningBanner = QFrame(self)
+        self.credentialWarningBanner.setObjectName("CredentialWarningBanner")
+        warn_l = QHBoxLayout(self.credentialWarningBanner)
+        warn_l.setContentsMargins(14, 10, 14, 10)
+        self.credentialWarningLabel = QLabel(
+            t("common.credential_warning"), self.credentialWarningBanner
+        )
+        self.credentialWarningLabel.setObjectName("CredentialWarningLabel")
+        self.credentialWarningLabel.setWordWrap(True)
+        warn_l.addWidget(self.credentialWarningLabel)
+        setCustomStyleSheet(
+            self.credentialWarningBanner,
+            "QFrame#CredentialWarningBanner { background-color: #FEF2F2; border: 1px solid #FCA5A5; border-radius: 8px; }",
+            "QFrame#CredentialWarningBanner { background-color: #3B181C; border: 1px solid #991B1B; border-radius: 8px; }",
+        )
+        setCustomStyleSheet(
+            self.credentialWarningLabel,
+            "QLabel#CredentialWarningLabel { color: #DC2626; font-size: 13px; font-weight: 700; background: transparent; border: none; }",
+            "QLabel#CredentialWarningLabel { color: #FCA5A5; font-size: 13px; font-weight: 700; background: transparent; border: none; }",
+        )
+        self.viewLayout.addWidget(self.credentialWarningBanner)
 
         scroll = _FitWidthScrollArea(self)
         scroll.setWidgetResizable(True)

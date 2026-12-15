@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from cipherbook.core.exceptions import (
+    AuthenticationError,
+    InvalidVaultFormatError,
+    SlotNotFoundError,
+    VaultCorruptedError,
+)
+
 SUPPORTED_LANGUAGES = ("zh", "en")
 _current_language = "zh"
 
@@ -31,7 +38,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "common.help_tip": "使用说明",
         "common.copied_title": "已复制",
         "common.copied_plain": "已复制到剪贴板",
-        "common.copied_secret": "已复制到剪贴板（将在 {seconds} 秒后自动清空）",
+        "common.copied_secret": "机密已复制：粘贴一次后将自动清除，未粘贴则在 {minutes} 分钟后清除",
+        "common.copied_secret_sec": "机密已复制：粘贴一次后将自动清除，未粘贴则在 {seconds} 秒后清除",
+        "common.credential_warning": "重要提醒：您需要注意保管好 Cipher Book 的密码凭证，一旦缺失将无法复原！",
         "common.op_done": "操作完成",
         "common.name_empty_title": "名称不能为空",
         "common.name_empty_msg": "请输入有效名称。",
@@ -328,7 +337,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "进入与返回：点卡片图标或标题进入下级；点返回按钮、面包屑、鼠标侧键或 Alt+← 返回。\n"
             "卡片拖拽排序：按住卡片左侧「⋮⋮」把手或空白中部上下拖动，实时调整顺序。\n"
             "文字可复制：卡片中的标题与内容文字可直接用鼠标划选复制，不会误触拖拽。\n"
-            "密码查看与复制：机密行点「眼睛」可常显/隐藏明文；点「复制」后将定时自动清空剪贴板。\n"
+            "密码查看与复制：机密行点「眼睛」可常显/隐藏；点击复制或 Ctrl+C 复制后，粘贴一次即清空，未粘贴 5 分钟后自动清除。\n"
             "网址快捷访问：网址行点击右侧「地球」按钮，可直接调用默认浏览器打开。\n"
             "编辑与删除：点击右侧铅笔或垃圾桶按钮可随时修改内容或删除条目。"
         ),
@@ -348,7 +357,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "全局搜索：点搜索框或按 Ctrl+F / Ctrl+K 搜索全部分组；勾选「搜密码值」可匹配明文密码。\n"
             "保存与锁定：改动在点「保存」(Ctrl+S) 后才写入文件；点「锁定」(Ctrl+L) 或超时自动保存锁定。\n"
             "强密码生成：点击顶部钥匙按钮可自定义长度与字符类型，一键生成高强度随机密码。\n"
-            "安全与设置：点击顶部齿轮按钮可更换凭据、管理恢复码、设置锁定/剪贴板时长与切换语言。"
+            "安全与设置：点击顶部齿轮按钮可更换凭据、轮换恢复码、设置锁定时间与切换语言。"
         ),
         "help.ack": "我知道了",
         # Dialogs: password generator
@@ -362,7 +371,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "pgen.symbols": "特殊符号 (!@#$...)",
         "pgen.ambiguous": "排除易混淆字符 (0, O, 1, l, I)",
         "pgen.use_btn": "使用此密码",
-        "pgen.copied_msg": "生成的密码已复制到剪贴板。",
+        "pgen.copied_msg": "生成的密码已复制：粘贴一次后将自动清除，未粘贴 5 分钟后清除。",
         # Dialogs: node dialogs
         "kind.text": "普通文本",
         "kind.secret": "机密密码（默认掩码）",
@@ -402,7 +411,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "rec.export_html": "导出恢复卡 (HTML)",
         "rec.export_txt": "导出纯文本 (TXT)",
         "rec.confirm_chk": "我已将应急恢复码抄写或导出至安全的离线位置",
-        "rec.copied_msg": "应急恢复码已复制到剪贴板，请勿长期留在剪贴板。",
+        "rec.copied_msg": "应急恢复码已复制：粘贴一次后将自动清除，未粘贴 5 分钟后清除。",
         "rec.export_html_title": "导出应急恢复卡 (HTML)",
         "rec.export_txt_title": "导出应急恢复卡 (TXT)",
         "rec.export_html_filter": "HTML 网页 (*.html)",
@@ -463,13 +472,29 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "sec.vault_id_line": "保险库 ID：{id}",
         "sec.vault_path_line": "当前文件：{path}",
         "sec.current_auth_line": "当前主认证方式：{mode}",
+        "sec.pwd_add": "添加主密码",
+        "sec.pwd_update": "更新主密码",
+        "sec.kf_add": "添加密钥文件",
+        "sec.kf_update": "更新密钥文件",
+        "sec.undo_delete": "撤销删除",
+        "sec.staged_del_pwd": "主密码",
+        "sec.staged_del_kf": "密钥文件",
+        "sec.staged_delete_note": "已标记待删除：{items}（点击下方「应用修改」后生效）",
+        "sec.last_cred_tip": "至少需保留 1 种加密凭据，无法删除最后一项。",
+        "sec.old_pwd_label": "输入旧密码（用于验证身份）",
+        "sec.old_pwd_ph": "请输入当前正在使用的主密码...",
+        "sec.old_pwd_ok": "✓ 旧密码正确",
+        "sec.old_pwd_bad": "✗ 旧密码不正确",
+        "sec.old_pwd_bad_title": "旧密码验证未通过",
+        "sec.old_pwd_req_msg": "请先输入正确的旧主密码后再保存修改。",
         "sec.kf_ph": "选择或生成新密钥文件...",
         "sec.gen_kf_btn": "生成密钥文件",
-        "sec.apply_cred_btn": "立即更新主解锁凭据",
-        "sec.envelope_note": "说明：基于信封加密架构，更换主密码或密钥文件只需毫秒级重封装文件头，无需重加密全部数据。",
-        "sec.rec_desc": "应急恢复槽位使用独立的 160-bit 随机恢复码封装同一把数据密钥 (DEK)。您可以随时生成新恢复码（旧恢复码立即作废）或彻底关闭该入口。",
-        "sec.rotate_rec_btn": "生成 / 轮换恢复码",
-        "sec.rotate_rec_btn_active": "轮换恢复码（使旧码作废）",
+        "sec.rotate_secret_chk": "更新秘密因子",
+        "sec.rotate_secret_desc": "重新生成内部保护因子并彻底重加密整个保险库；如开启了应急恢复，也将一并生成新恢复码并使旧码作废。若怀疑保险库文件曾外泄，更新后请手动删除旧的 .bak 备份文件。",
+        "sec.apply_cred_btn": "应用修改",
+        "sec.rec_desc": "应急恢复码可在您忘记主密码或丢失密钥文件时用于找回保险库。如果您需要新的应急恢复码，或怀疑旧码曾泄露，可随时轮换恢复码，旧恢复码将立即作废；也可彻底关闭该恢复入口。",
+        "sec.rotate_rec_btn": "轮换恢复码并使旧码作废",
+        "sec.rotate_rec_btn_active": "轮换恢复码并使旧码作废",
         "sec.rotate_rec_btn_inactive": "启用并生成应急恢复码",
         "sec.disable_rec_btn": "关闭恢复入口",
         "sec.rec_status_on": "当前状态：已启用应急恢复码",
@@ -479,20 +504,31 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "sec.backup_label": "保存前自动创建 .bak 备份文件",
         "sec.language_label": "界面语言 / Language",
         "sec.save_btn": "保存常规与偏好设置",
+        "sec.cred_no_change_msg": "请先勾选要添加/更新的凭据，或标记删除项，再点击应用修改。",
+        "sec.cred_need_one_msg": "保险库至少需要保留 1 种加密凭据，无法全部删除。",
         "sec.cred_pwd_empty": "请输入新主密码。",
         "sec.cred_mismatch_title": "密码不一致",
         "sec.cred_mismatch_msg": "两次输入的密码不一致。",
         "sec.cred_kf_msg": "请选择存在的密钥文件。",
+        "sec.cred_kf_reselect_msg": "未能读取当前密钥文件信息，请勾选「更新密钥文件」并重新选择对应文件。",
         "sec.cred_updated_title": "更新成功",
         "sec.cred_updated_msg": "主解锁凭据已更新并立即生效。",
+        "sec.cred_rotated_msg": "主解锁凭据与秘密因子均已更新并完成全库重加密。如担心旧副本泄露，请清理旧的 .bak 备份文件。",
         "sec.rec_updated_title": "恢复码已生效",
-        "sec.rec_updated_msg": "新的应急恢复槽位已写入保险库。",
+        "sec.rec_updated_msg": "新的应急恢复码已写入保险库，旧恢复码已作废。",
         "sec.rec_disable_title": "确认关闭应急恢复入口？",
         "sec.rec_disable_msg": "关闭后，如果同时忘记主密码或丢失密钥文件，将永久无法恢复此保险库数据。",
         "sec.rec_disable_yes": "确认关闭",
         "sec.rec_disabled_title": "已关闭",
-        "sec.rec_disabled_msg": "应急恢复槽位已从保险库移除。",
+        "sec.rec_disabled_msg": "应急恢复码入口已从保险库移除。",
         "sec.vault_name_empty_msg": "保险库名称不能为空。",
+        # Errors
+        "err.auth_failed": "主密码或密钥文件不正确，请核对后重试。",
+        "err.recovery_auth_failed": "应急恢复码不正确，请核对后重试。",
+        "err.vault_corrupted": "保险库文件已损坏或被篡改，未通过完整性校验。",
+        "err.invalid_format": "无效的 Cipher Book 保险库文件或文件格式不受支持。",
+        "err.slot_not_found": "该保险库未启用对应的解锁方式或恢复入口。",
+        "err.file_not_found": "找不到指定的文件，请检查路径是否存在。",
     },
     "en": {
         # Common / shared
@@ -519,7 +555,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "common.help_tip": "User Guide",
         "common.copied_title": "Copied",
         "common.copied_plain": "Copied to clipboard",
-        "common.copied_secret": "Copied to clipboard (auto-clears in {seconds}s)",
+        "common.copied_secret": "Secret copied: auto-clears right after 1 paste, or in {minutes} min if unused",
+        "common.copied_secret_sec": "Secret copied: auto-clears right after 1 paste, or in {seconds}s if unused",
+        "common.credential_warning": "Important: Please keep your Cipher Book credentials safe — once lost, they cannot be recovered!",
         "common.op_done": "Completed",
         "common.name_empty_title": "Name Required",
         "common.name_empty_msg": "Please enter a valid name.",
@@ -816,7 +854,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "Enter & go back: click card icon/title to enter; Back button, mouse Back, or Alt+← returns.\n"
             "Drag to reorder: hold the '⋮⋮' grip or open middle area to drag cards up/down smoothly.\n"
             "Copy text freely: drag across card titles or values to select and copy without triggering drag.\n"
-            "Password actions: click the eye icon to keep plaintext visible; Copy auto-clears secrets.\n"
+            "Password actions: click the eye icon to toggle plaintext; Copy or Ctrl+C clears after 1 paste or 5 min.\n"
             "Open URLs: click the globe button on URL fields to launch in your default browser.\n"
             "Edit & delete: use the right-side pencil or trash buttons to update or remove items."
         ),
@@ -836,7 +874,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "Global search: search all levels via Ctrl+F / Ctrl+K; check 'Search Secrets' if needed.\n"
             "Save & Lock: edits stay in RAM until Save (Ctrl+S); Lock (Ctrl+L) or idle auto-saves & locks.\n"
             "Password Generator: click the key icon to generate strong random passwords.\n"
-            "Security & Settings: click the gear icon for credentials, recovery keys, timers, and language."
+            "Security & Settings: click the gear icon for credentials, recovery keys, auto-lock, and language."
         ),
         "help.ack": "Got It",
         # Dialogs: password generator
@@ -850,7 +888,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "pgen.symbols": "Symbols (!@#$...)",
         "pgen.ambiguous": "Exclude Ambiguous (0, O, 1, l, I)",
         "pgen.use_btn": "Use Password",
-        "pgen.copied_msg": "Generated password copied to clipboard.",
+        "pgen.copied_msg": "Generated password copied: clears after 1 paste or 5 min if unused.",
         # Dialogs: node dialogs
         "kind.text": "Plain Text",
         "kind.secret": "Secret (Masked)",
@@ -890,7 +928,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "rec.export_html": "Export Card (HTML)",
         "rec.export_txt": "Export Text (TXT)",
         "rec.confirm_chk": "I have stored this Emergency Recovery Key in a safe offline location",
-        "rec.copied_msg": "Recovery key copied to clipboard. Clear it after saving.",
+        "rec.copied_msg": "Recovery key copied: clears after 1 paste or 5 min if unused.",
         "rec.export_html_title": "Export Emergency Recovery Card (HTML)",
         "rec.export_txt_title": "Export Emergency Recovery Card (TXT)",
         "rec.export_html_filter": "HTML Document (*.html)",
@@ -951,13 +989,29 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "sec.vault_id_line": "Vault ID: {id}",
         "sec.vault_path_line": "File Path: {path}",
         "sec.current_auth_line": "Current Primary Auth: {mode}",
+        "sec.pwd_add": "Add Master Password",
+        "sec.pwd_update": "Update Master Password",
+        "sec.kf_add": "Add Keyfile",
+        "sec.kf_update": "Update Keyfile",
+        "sec.undo_delete": "Undo Delete",
+        "sec.staged_del_pwd": "Master Password",
+        "sec.staged_del_kf": "Keyfile",
+        "sec.staged_delete_note": "Marked for removal: {items} (takes effect after clicking Apply Changes)",
+        "sec.last_cred_tip": "At least 1 credential factor must remain enabled.",
+        "sec.old_pwd_label": "Current Master Password (Identity Check)",
+        "sec.old_pwd_ph": "Enter your current master password...",
+        "sec.old_pwd_ok": "✓ Current password verified",
+        "sec.old_pwd_bad": "✗ Incorrect current password",
+        "sec.old_pwd_bad_title": "Verification Failed",
+        "sec.old_pwd_req_msg": "Please enter the correct current master password before applying changes.",
         "sec.kf_ph": "Select or generate new keyfile...",
         "sec.gen_kf_btn": "New Keyfile",
-        "sec.apply_cred_btn": "Update Primary Credentials Now",
-        "sec.envelope_note": "Note: Envelope encryption re-wraps only the header in milliseconds without re-encrypting vault payloads.",
-        "sec.rec_desc": "The recovery slot wraps the same Data Encryption Key (DEK) with an independent 160-bit key. You can rotate or disable it anytime.",
-        "sec.rotate_rec_btn": "Generate / Rotate Key",
-        "sec.rotate_rec_btn_active": "Rotate Key (Invalidates Old)",
+        "sec.rotate_secret_chk": "Rotate Secret Factor",
+        "sec.rotate_secret_desc": "Generates a brand-new internal protection secret and re-encrypts the entire vault. If emergency recovery is enabled, a new recovery key will also be issued and the old one revoked. Delete old .bak backups manually if a leak is suspected.",
+        "sec.apply_cred_btn": "Apply Changes",
+        "sec.rec_desc": "Your emergency recovery key unlocks the vault if you lose your primary password or keyfile. If you need a new recovery key or suspect the old one leaked, rotate it anytime below to invalidate the previous key immediately, or disable recovery completely.",
+        "sec.rotate_rec_btn": "Rotate Recovery Key & Revoke Old One",
+        "sec.rotate_rec_btn_active": "Rotate Recovery Key & Revoke Old One",
         "sec.rotate_rec_btn_inactive": "Enable & Generate Key",
         "sec.disable_rec_btn": "Disable Recovery",
         "sec.rec_status_on": "Status: Emergency Recovery Enabled",
@@ -967,20 +1021,31 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "sec.backup_label": "Create .bak Backup Before Saving",
         "sec.language_label": "Language / 界面语言",
         "sec.save_btn": "Save General & Preferences",
+        "sec.cred_no_change_msg": "Select at least one add/update or delete action before applying.",
+        "sec.cred_need_one_msg": "At least one credential factor must remain enabled.",
         "sec.cred_pwd_empty": "Please enter a new master password.",
         "sec.cred_mismatch_title": "Passwords Mismatch",
         "sec.cred_mismatch_msg": "The two password entries do not match.",
         "sec.cred_kf_msg": "Please select an existing keyfile.",
+        "sec.cred_kf_reselect_msg": "Current keyfile hash unavailable in session; please check Update Keyfile and select the file.",
         "sec.cred_updated_title": "Updated",
         "sec.cred_updated_msg": "Primary unlock credentials updated immediately.",
+        "sec.cred_rotated_msg": "Primary credentials and secret factor rotated with full vault re-encryption. Remove old .bak backups if needed.",
         "sec.rec_updated_title": "Recovery Key Active",
-        "sec.rec_updated_msg": "New emergency recovery slot saved to vault.",
+        "sec.rec_updated_msg": "New emergency recovery key saved and previous key invalidated.",
         "sec.rec_disable_title": "Disable Emergency Recovery?",
         "sec.rec_disable_msg": "If you disable this and lose both your password and keyfile, the vault cannot be recovered.",
         "sec.rec_disable_yes": "Disable",
         "sec.rec_disabled_title": "Disabled",
-        "sec.rec_disabled_msg": "Emergency recovery slot removed from vault.",
+        "sec.rec_disabled_msg": "Emergency recovery access removed from vault.",
         "sec.vault_name_empty_msg": "Vault name cannot be empty.",
+        # Errors
+        "err.auth_failed": "Incorrect master password or keyfile. Please check and try again.",
+        "err.recovery_auth_failed": "Incorrect emergency recovery key. Please check and try again.",
+        "err.vault_corrupted": "Vault file is corrupted or tampered with and failed integrity verification.",
+        "err.invalid_format": "Invalid Cipher Book vault file or unsupported format.",
+        "err.slot_not_found": "This vault does not have the requested unlock or recovery method enabled.",
+        "err.file_not_found": "The specified file could not be found. Please check the path.",
     },
 }
 
@@ -1003,3 +1068,18 @@ def t(key: str, **kwargs: object) -> str:
     table = TRANSLATIONS.get(_current_language, TRANSLATIONS["zh"])
     template = table.get(key) or TRANSLATIONS["zh"].get(key) or key
     return template.format(**kwargs) if kwargs else template
+
+
+def format_vault_error(exc: Exception, *, is_recovery: bool = False) -> str:
+    """Map low-level domain exceptions to clear localized user messages."""
+    if isinstance(exc, AuthenticationError):
+        return t("err.recovery_auth_failed" if is_recovery else "err.auth_failed")
+    if isinstance(exc, VaultCorruptedError):
+        return t("err.vault_corrupted")
+    if isinstance(exc, InvalidVaultFormatError):
+        return t("err.invalid_format")
+    if isinstance(exc, SlotNotFoundError):
+        return t("err.slot_not_found")
+    if isinstance(exc, FileNotFoundError):
+        return t("err.file_not_found")
+    return str(exc)

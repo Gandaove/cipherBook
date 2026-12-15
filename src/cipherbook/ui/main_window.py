@@ -10,7 +10,7 @@ from qfluentwidgets import InfoBar, InfoBarPosition, MessageBox, isDarkTheme, qc
 from cipherbook import APP_NAME, __version__
 from cipherbook.core.container import VaultSession, save_vault_session
 from cipherbook.core.i18n import get_language, set_language, t
-from cipherbook.services.clipboard import SecureClipboard
+from cipherbook.services.clipboard import SecureClipboard, register_shared_clipboard
 from cipherbook.services.settings import SettingsManager
 from cipherbook.ui.theme import (
     apply_app_theme,
@@ -30,6 +30,7 @@ class MainWindow(QMainWindow):
         self._settings = settings_manager
         self._session: VaultSession | None = None
         self._clipboard = SecureClipboard(self)
+        register_shared_clipboard(self._clipboard)
         self._applied_theme_dark: bool | None = None
 
         self.setWindowTitle(APP_NAME)
@@ -67,6 +68,10 @@ class MainWindow(QMainWindow):
         self.workspaceView.dirty_changed.connect(self._update_window_title)
         self.workspaceView.language_changed.connect(self._apply_language_change)
         self._clipboard.cleared.connect(self._on_clipboard_cleared)
+        self._clipboard.secret_copied.connect(self._on_secret_manually_copied)
+        self._clipboard.install_secret_copy_monitor(
+            lambda: self._settings.settings.clipboard_clear_seconds
+        )
 
         qconfig.themeChanged.connect(self._on_theme_changed)
         self._apply_surface_theme()
@@ -181,6 +186,23 @@ class MainWindow(QMainWindow):
                 duration=2000,
             )
 
+    def _on_secret_manually_copied(self, seconds: int) -> None:
+        if not self.isVisible():
+            return
+        if seconds >= 60 and seconds % 60 == 0:
+            msg = t("common.copied_secret", minutes=seconds // 60)
+        elif seconds > 0:
+            msg = t("common.copied_secret_sec", seconds=seconds)
+        else:
+            msg = t("common.copied_plain")
+        InfoBar.success(
+            t("common.copied_title"),
+            msg,
+            parent=self,
+            position=InfoBarPosition.TOP,
+            duration=2200,
+        )
+
     def _toggle_language(self) -> None:
         next_lang = "en" if get_language() == "zh" else "zh"
         self._settings.settings.language = set_language(next_lang)
@@ -232,6 +254,7 @@ class MainWindow(QMainWindow):
                     return
 
         self._lock_vault(clear_clipboard=True)
+        self._clipboard.uninstall_secret_copy_monitor()
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)

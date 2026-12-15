@@ -614,6 +614,9 @@ def _unique_target_path(directory: Path, filename: str) -> Path:
         counter += 1
 
 
+FIELD_EXPORT_FILENAME = "cipherBook_field_out.txt"
+
+
 def export_node_to_dir(node: VaultNode, dest_dir: Path) -> list[Path]:
     """Export a node (and any nested subtree) to disk while preserving directory hierarchy."""
     dest_dir = Path(dest_dir)
@@ -627,8 +630,7 @@ def export_node_to_dir(node: VaultNode, dest_dir: Path) -> list[Path]:
         return exported
 
     if node.node_type == NodeType.FIELD:
-        safe_name = sanitize_filename(node.name, fallback="field")
-        target = _unique_target_path(dest_dir, f"{safe_name}.txt")
+        target = _unique_target_path(dest_dir, FIELD_EXPORT_FILENAME)
         lines = [f"字段名称: {node.name}", f"字段类型: {node.field_kind.value}", f"内容:\n{node.value}"]
         if node.note:
             lines.append(f"备注:\n{node.note}")
@@ -636,7 +638,7 @@ def export_node_to_dir(node: VaultNode, dest_dir: Path) -> list[Path]:
         exported.append(target)
         return exported
 
-    # GROUP 节点：按原始树层级在磁盘创建同名子目录，直接字段汇总至 _fields.txt，附件与子分组递归导出
+    # GROUP 节点：按原始树层级在磁盘创建同名子目录，直接字段汇总至 cipherBook_field_out.txt，附件与子分组递归导出
     group_dir = dest_dir / sanitize_filename(node.name, fallback="group")
     group_dir.mkdir(parents=True, exist_ok=True)
 
@@ -654,7 +656,7 @@ def export_node_to_dir(node: VaultNode, dest_dir: Path) -> list[Path]:
             if fld.note:
                 summary_lines.append(f"  备注: {fld.note}")
             summary_lines.append("")
-        fields_file = _unique_target_path(group_dir, "_fields.txt")
+        fields_file = _unique_target_path(group_dir, FIELD_EXPORT_FILENAME)
         fields_file.write_text("\n".join(summary_lines), encoding="utf-8")
         exported.append(fields_file)
 

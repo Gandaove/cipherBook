@@ -59,7 +59,7 @@ class KdfParams:
 
     name: str = "argon2id"
     time_cost: int = 3
-    memory_cost: int = 65536
+    memory_cost: int = 131072
     parallelism: int = 2
     hash_len: int = 32
 
@@ -119,6 +119,7 @@ class Credentials:
     password: str | None = None
     keyfile_path: Path | None = None
     keyfile_bytes: bytes | None = None
+    keyfile_hash: bytes | None = None
     recovery_key: str | None = None
 
     def __post_init__(self) -> None:
@@ -126,9 +127,17 @@ class Credentials:
             self.auth_mode = AuthMode(self.auth_mode)
         if self.keyfile_path is not None and not isinstance(self.keyfile_path, Path):
             self.keyfile_path = Path(self.keyfile_path)
+        if self.keyfile_hash is not None:
+            self.keyfile_hash = bytes(self.keyfile_hash)
+            if len(self.keyfile_hash) != 32:
+                raise ValueError("keyfile_hash must be 32 bytes (SHA-256).")
 
         has_pwd = bool(self.password)
-        has_kf = self.keyfile_bytes is not None or self.keyfile_path is not None
+        has_kf = (
+            self.keyfile_bytes is not None
+            or self.keyfile_path is not None
+            or self.keyfile_hash is not None
+        )
         has_rec = bool(self.recovery_key and self.recovery_key.strip())
 
         if self.auth_mode == AuthMode.PASSWORD and not has_pwd:
@@ -251,6 +260,8 @@ def is_valid_recovery_key(key: str) -> bool:
 
 
 def _resolve_keyfile_hash(creds: Credentials) -> bytes:
+    if creds.keyfile_hash is not None:
+        return bytes(creds.keyfile_hash)
     if creds.keyfile_bytes is not None:
         return hash_keyfile(creds.keyfile_bytes)
     if creds.keyfile_path is not None:

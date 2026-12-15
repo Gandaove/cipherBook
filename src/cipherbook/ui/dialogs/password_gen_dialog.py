@@ -26,6 +26,12 @@ from cipherbook.core.password_gen import (
     evaluate_password_strength,
     generate_password,
 )
+from cipherbook.services.clipboard import (
+    DEFAULT_SECRET_CLIPBOARD_SECONDS,
+    SecureClipboard,
+    get_shared_clipboard,
+    mark_widget_secret_copy,
+)
 
 
 class PasswordGeneratorDialog(MessageBoxBase):
@@ -43,6 +49,7 @@ class PasswordGeneratorDialog(MessageBoxBase):
         self.outputLabel.setObjectName("MonospaceBadge")
         self.outputLabel.setWordWrap(True)
         self.outputLabel.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        mark_widget_secret_copy(self.outputLabel)
         self.viewLayout.addWidget(self.outputLabel)
 
         # Action row + strength meter
@@ -135,9 +142,19 @@ class PasswordGeneratorDialog(MessageBoxBase):
         self.strengthText.setText(f"{strength.label} · {strength.entropy_bits} bits")
 
     def _copy_current(self) -> None:
-        clipboard = QApplication.clipboard()
-        if clipboard is not None and self.selected_password:
-            clipboard.setText(self.selected_password)
+        app = QApplication.instance()
+        if app is not None and self.selected_password:
+            clip = get_shared_clipboard(self)
+            secs = getattr(
+                getattr(getattr(clip.parent(), "_settings", None), "settings", None),
+                "clipboard_clear_seconds",
+                DEFAULT_SECRET_CLIPBOARD_SECONDS,
+            )
+            clip.copy_text(
+                self.selected_password,
+                is_secret=True,
+                clear_after_seconds=secs,
+            )
             InfoBar.success(
                 title=t("common.copied_title"),
                 content=t("pgen.copied_msg"),

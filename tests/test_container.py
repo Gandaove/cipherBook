@@ -12,11 +12,20 @@ from cipherbook.core.container import (
     inspect_vault_header,
     open_vault_file,
     open_vault_with_recovery,
+    rotate_dek_and_save,
     save_vault_session,
     update_vault_slots,
 )
-from cipherbook.core.crypto import AuthMode, Credentials, KdfParams, SlotType, wrap_dek
-from cipherbook.core.exceptions import VaultCorruptedError
+from cipherbook.core.crypto import (
+    AuthMode,
+    Credentials,
+    KdfParams,
+    SlotType,
+    generate_keyfile,
+    generate_recovery_key,
+    wrap_dek,
+)
+from cipherbook.core.exceptions import AuthenticationError, VaultCorruptedError
 from cipherbook.core.models import FieldKind, VaultNode
 
 FAST_KDF = KdfParams(time_cost=1, memory_cost=8192, parallelism=1)
@@ -129,3 +138,109 @@ def test_tampered_vault_header_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(VaultCorruptedError):
         open_vault_file(vault_path, creds)
+
+
+def test_session_auth_material_and_dek_rotation_with_recovery(tmp_path: Path) -> None:
+    vault_path = tmp_path / "dek_rot.cbk"
+    kf1 = tmp_path / "kf1.cbkey"
+    kf2 = tmp_path / "kf2.cbkey"
+    generate_keyfile(kf1)
+    generate_keyfile(kf2)
+
+    creds1 = Credentials(
+        auth_mode=AuthMode.PASSWORD_AND_KEYFILE,
+        password="FirstPassword!1",
+        keyfile_path=kf1,
+    )
+    session, rec1 = create_vault_file(
+        path=vault_path,
+        vault_name="RotateDEK",
+        primary_creds=creds1,
+        enable_recovery=True,
+        kdf_params=FAST_KDF,
+    )
+    assert rec1 is not None
+    assert session.has_session_password_verifier is True
+    assert session.verify_password("FirstPassword!1") is True
+    assert session.verify_password("WrongPassword") is False
+    assert session.session_keyfile_hash is not None
+
+    session.vault.add_child(
+        session.vault.root.id,
+        VaultNode.make_field("Token", "secret-val", FieldKind.SECRET),
+    )
+    session.dirty = True
+    save_vault_session(session, create_backup=False)
+    old_dek_bytes = bytes(session.dek)
+    _, payload_before = _parse_container_bytes(vault_path.read_bytes())
+
+    creds2 = Credentials(
+        auth_mode=AuthMode.PASSWORD_AND_KEYFILE,
+        password="SecondPassword!2",
+        keyfile_path=kf2,
+    )
+    rec2 = generate_recovery_key()
+    rotate_dek_and_save(
+        session,
+        creds2,
+        new_recovery_key=rec2,
+        create_backup=False,
+        kdf_params=FAST_KDF,
+    )
+
+    # New DEK, fresh ciphertext, updated session auth verifier
+    assert bytes(session.dek) != old_dek_bytes
+    _, payload_after = _parse_container_bytes(vault_path.read_bytes())
+    assert payload_before != payload_after
+    assert session.verify_password("SecondPassword!2") is True
+    assert session.verify_password("FirstPassword!1") is False
+
+    # lock() scrubs DEK + session HMAC + keyfile hash
+    session.lock()
+    assert not any(session.dek)
+    assert session.has_session_password_verifier is False
+    assert session.session_keyfile_hash is None
+
+    # Old credentials & old recovery key fail; new primary creds & new recovery key succeed
+    with pytest.raises(AuthenticationError):
+        open_vault_file(vault_path, creds1)
+    with pytest.raises(AuthenticationError):
+        open_vault_with_recovery(vault_path, rec1)
+
+    reopened = open_vault_file(vault_path, creds2)
+    assert any(n.name == "Token" and n.value == "secret-val" for n in reopened.vault.iter_nodes())
+    reopened.lock()
+
+    rec_session = open_vault_with_recovery(vault_path, rec2)
+    assert any(n.name == "Token" and n.value == "secret-val" for n in rec_session.vault.iter_nodes())
+    rec_session.lock()
+
+
+def test_default_kdf_128m_on_create_and_64m_compat(tmp_path: Path) -> None:
+    legacy_64m_path = tmp_path / "legacy64.cbk"
+    creds = Credentials(auth_mode=AuthMode.PASSWORD, password="CompatPass!1")
+    s_legacy, _ = create_vault_file(
+        path=legacy_64m_path,
+        vault_name="Legacy64",
+        primary_creds=creds,
+        enable_recovery=False,
+        kdf_params=KdfParams(memory_cost=65536),
+    )
+    assert s_legacy.primary_slot is not None
+    assert s_legacy.primary_slot.kdf.memory_cost == 65536
+    s_legacy.lock()
+
+    reopened_64 = open_vault_file(legacy_64m_path, creds)
+    assert reopened_64.vault.name == "Legacy64"
+    reopened_64.lock()
+
+    modern_128m_path = tmp_path / "modern128.cbk"
+    s_modern, _ = create_vault_file(
+        path=modern_128m_path,
+        vault_name="Modern128",
+        primary_creds=creds,
+        enable_recovery=False,
+    )
+    assert s_modern.primary_slot is not None
+    assert s_modern.primary_slot.kdf.memory_cost == 131072
+    s_modern.lock()

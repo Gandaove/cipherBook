@@ -77,6 +77,7 @@ from cipherbook.core.history import (
 )
 from cipherbook.core.i18n import get_language, t
 from cipherbook.core.models import (
+    FIELD_EXPORT_FILENAME,
     FieldKind,
     NodeType,
     Vault,
@@ -90,6 +91,7 @@ from cipherbook.core.models import (
     sanitize_filename,
 )
 from cipherbook.core.password_gen import evaluate_password_strength
+from cipherbook.services.clipboard import mark_widget_secret_copy
 from cipherbook.services.os_drop_target import DropTargetResult, WindowsDropTargetResolver
 from cipherbook.ui.dialogs.node_dialogs import (
     FieldEditDialog,
@@ -1330,6 +1332,7 @@ class VaultDetailPanel(QWidget):
 
         if fld.field_kind == FieldKind.SECRET:
             val_label.setText("••••••••••••" if fld.value else t("common.empty"))
+            mark_widget_secret_copy(val_label)
         elif fld.field_kind == FieldKind.NOTE:
             preview = fld.value.strip().splitlines()[0] if fld.value.strip() else t("common.empty")
             if len(fld.value.splitlines()) > 1 or len(preview) > 90:
@@ -1537,6 +1540,7 @@ class VaultDetailPanel(QWidget):
             val_lbl.setPalette(pal)
             val_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             val_lbl.setWordWrap(True)
+            mark_widget_secret_copy(val_lbl)
             eye_btn = ToggleToolButton(FluentIcon.VIEW, card)
             eye_btn.setToolTip(t("detail.toggle_secret_tip"))
 
@@ -2148,7 +2152,7 @@ class VaultDetailPanel(QWidget):
                         summary_lines.append(f"  备注: {fld.note}")
                     summary_lines.append("")
                 _write_file_with_conflict(
-                    dest_group_dir / "_fields.txt",
+                    dest_group_dir / FIELD_EXPORT_FILENAME,
                     "\n".join(summary_lines).encode("utf-8"),
                 )
 

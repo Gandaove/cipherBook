@@ -584,13 +584,14 @@ class WorkspaceView(QWidget):
     def _copy_to_clipboard(self, text: str, is_secret: bool) -> None:
         secs = self._settings.settings.clipboard_clear_seconds
         self._clipboard.copy_text(text, is_secret=is_secret, clear_after_seconds=secs)
-        msg = (
-            t("common.copied_secret", seconds=secs)
-            if (is_secret and secs > 0)
-            else t("common.copied_plain")
-        )
+        if is_secret and secs >= 60 and secs % 60 == 0:
+            msg = t("common.copied_secret", minutes=secs // 60)
+        elif is_secret and secs > 0:
+            msg = t("common.copied_secret_sec", seconds=secs)
+        else:
+            msg = t("common.copied_plain")
         InfoBar.success(
-            t("common.copied_title"), msg, parent=self.window(), position=InfoBarPosition.TOP, duration=2000
+            t("common.copied_title"), msg, parent=self.window(), position=InfoBarPosition.TOP, duration=2400
         )
 
     def _show_status_toast(self, message: str) -> None:
