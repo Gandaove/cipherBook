@@ -31,7 +31,7 @@ from cipherbook.core.crypto import (
 from cipherbook.core.exceptions import AuthenticationError, InvalidVaultFormatError
 from cipherbook.core.models import FieldKind, Vault, VaultNode
 
-_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "scripts" / "migrate_security_upgrade.py"
+_SCRIPT_PATH = Path(__file__).resolve().parent.parent.parent.parent / "scripts" / "migrate_security_upgrade.py"
 _SPEC = importlib.util.spec_from_file_location("migrate_security_upgrade", _SCRIPT_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 mig_mod = importlib.util.module_from_spec(_SPEC)

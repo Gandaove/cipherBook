@@ -65,11 +65,17 @@ def build_ico(svg_path: Path, ico_path: Path) -> None:
 
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
-    res_dir = root / "src" / "cipherbook" / "ui" / "resources"
-    svg_path = res_dir / "app_icon.svg"
-    ico_path = res_dir / "app_icon.ico"
-    build_ico(svg_path, ico_path)
-    print(f"Generated icon: {ico_path}")
+    py_res_dir = root / "src" / "cipherbook_py" / "src" / "cipherbook" / "ui" / "resources"
+    rust_assets_dir = root / "src" / "cipherbook" / "crates" / "cipherbook-app" / "assets"
+    svg_path = py_res_dir / "app_icon.svg"
+    py_ico_path = py_res_dir / "app_icon.ico"
+    build_ico(svg_path, py_ico_path)
+    rust_assets_dir.mkdir(parents=True, exist_ok=True)
+    rust_ico_path = rust_assets_dir / "app_icon.ico"
+    rust_svg_path = rust_assets_dir / "app_icon.svg"
+    rust_ico_path.write_bytes(py_ico_path.read_bytes())
+    rust_svg_path.write_bytes(svg_path.read_bytes())
+    print(f"Generated icons: {py_ico_path} and {rust_ico_path}")
     return 0
 
 

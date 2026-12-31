@@ -113,8 +113,8 @@ class UnlockView(QWidget):
         center_row.addStretch(1)
 
         self.card = ElevatedCardWidget(container)
-        self.card.setMinimumWidth(500)
-        self.card.setMaximumWidth(560)
+        self.card.setMinimumWidth(620)
+        self.card.setMaximumWidth(660)
         card_layout = QVBoxLayout(self.card)
         card_layout.setContentsMargins(32, 24, 32, 28)
         card_layout.setSpacing(14)

@@ -1,0 +1,157 @@
+/* 与 Python Qt Fluent 版保持一致的配色 Token 与清晰柔和字体栈 */
+:root {
+  color-scheme: light;
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+
+  /* Light theme (default) */
+  --bg: #F4F6F9;
+  --surface: #FFFFFF;
+  --surface-alt: #F8FAFC;
+  --surface-hover: rgba(15, 108, 189, 0.07);
+  --card-hover: rgba(15, 108, 189, 0.11);
+  --selected-bg: rgba(15, 108, 189, 0.14);
+  --border: #E2E8F0;
+  --border-strong: #CBD5E1;
+
+  --text: #111827;
+  --text-secondary: #374151;
+  --text-muted: #64748B;
+
+  --accent: #0F6CBD;
+  --accent-hover: #0B5AA0;
+  --accent-soft: #EFF6FF;
+  --accent-border: #BFDBFE;
+  --accent-text: #0F6CBD;
+
+  --danger: #DC2626;
+  --danger-hover: #B91C1C;
+  --danger-bg: #FEF2F2;
+  --danger-border: #FCA5A5;
+
+  --warn-bg: #FEF3C7;
+  --warn-border: #FDE68A;
+  --warn-text: #B45309;
+
+  --ok-text: #15803D;
+  --ok-bg: #ECFDF5;
+  --ok-border: #A7F3D0;
+
+  --mono-bg: #F1F5F9;
+  --mono-text: #111827;
+  --mono-border: #CBD5E1;
+
+  --help-section-bg: #F8FAFC;
+  --help-section-hover: #EEF4FB;
+  --help-item-bg: #FFFFFF;
+  --help-item-hover: #EEF5FC;
+
+  --tree-drop-bg: rgba(224, 240, 255, 0.92);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.09);
+  --shadow-lg: 0 18px 42px rgba(15, 23, 42, 0.18);
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #1C1E22;
+  --surface: #23262C;
+  --surface-alt: #1E2127;
+  --surface-hover: rgba(255, 255, 255, 0.07);
+  --card-hover: rgba(59, 130, 246, 0.18);
+  --selected-bg: rgba(59, 130, 246, 0.25);
+  --border: #30343D;
+  --border-strong: #3E4451;
+
+  --text: #E6EAF0;
+  --text-secondary: #CBD5E1;
+  --text-muted: #94A3B8;
+
+  --accent: #3B82F6;
+  --accent-hover: #60A5FA;
+  --accent-soft: rgba(15, 108, 189, 0.18);
+  --accent-border: rgba(59, 130, 246, 0.42);
+  --accent-text: #60A5FA;
+
+  --danger: #EF4444;
+  --danger-hover: #F87171;
+  --danger-bg: rgba(153, 27, 27, 0.28);
+  --danger-border: rgba(248, 113, 113, 0.45);
+
+  --warn-bg: rgba(245, 158, 11, 0.18);
+  --warn-border: rgba(245, 158, 11, 0.42);
+  --warn-text: #FBBF24;
+
+  --ok-text: #34D399;
+  --ok-bg: rgba(16, 185, 129, 0.16);
+  --ok-border: rgba(52, 211, 153, 0.4);
+
+  --mono-bg: #16181D;
+  --mono-text: #93C5FD;
+  --mono-border: #2D3748;
+
+  --help-section-bg: #20242C;
+  --help-section-hover: #283040;
+  --help-item-bg: #252A33;
+  --help-item-hover: #2E3748;
+
+  --tree-drop-bg: rgba(30, 58, 108, 0.88);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.34);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.52);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+#app {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.selectable-text {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+/* 清晰克制的自定义滚动条 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}

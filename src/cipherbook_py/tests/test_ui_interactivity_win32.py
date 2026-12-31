@@ -161,6 +161,7 @@ def test_live_win32_dialogs_remain_clickable_and_non_blocking(tmp_path: Path) ->
 
     env = dict(os.environ)
     env.pop("QT_QPA_PLATFORM", None)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
     result = subprocess.run(
         [sys.executable, str(runner), str(tmp_path)],
         env=env,
@@ -368,6 +369,7 @@ def test_live_win32_secret_copy_all_pathways_paste_to_external_edit_once(tmp_pat
 
     env = dict(os.environ)
     env.pop("QT_QPA_PLATFORM", None)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
     result = subprocess.run(
         [sys.executable, str(runner), str(tmp_path), str(paste_worker)],
         env=env,

@@ -11,7 +11,9 @@ __pycache__/
 # Build & packaging outputs
 build/
 dist/
-src/cipherbook/ui/resources/app_icon.ico
+src/cipherbook/target/
+src/cipherbook_py/src/cipherbook/ui/resources/app_icon.ico
+src/cipherbook/crates/cipherbook-app/assets/app_icon.ico
 
 # IDE
 .vscode/

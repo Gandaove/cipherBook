@@ -566,7 +566,7 @@ def render_recovery_card_html(
     padding: 36px;
   }}
   .card {{
-    max-width: 680px;
+    max-width: 820px;
     margin: 0 auto;
     background: #ffffff;
     border: 1px solid #d1d5db;
@@ -589,13 +589,19 @@ def render_recovery_card_html(
     background: #0f172a;
     color: #f8fafc;
     font-family: Consolas, "Cascadia Mono", monospace;
-    font-size: 20px;
-    letter-spacing: 1.5px;
+    font-size: clamp(13px, 1.9vw, 18px);
+    letter-spacing: 0.6px;
     text-align: center;
     padding: 20px 16px;
     border-radius: 10px;
     margin: 18px 0 24px;
-    word-break: break-all;
+    white-space: nowrap;
+    overflow-x: auto;
+  }}
+  @media print {{
+    body {{ padding: 12px; background: #ffffff; }}
+    .card {{ max-width: 100%; box-shadow: none; }}
+    .key-box {{ font-size: 14px; letter-spacing: 0.4px; white-space: nowrap; overflow: visible; }}
   }}
   .tips {{
     background: #fffbeb;
